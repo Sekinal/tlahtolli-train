@@ -309,6 +309,7 @@ def prepare_annealing_tokens(
 
 
 @torch.inference_mode()
+@torch.compiler.disable
 def eval_nll_buckets(
     model: Any,
     tokenizer: Any,

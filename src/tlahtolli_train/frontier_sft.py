@@ -312,6 +312,7 @@ def attach_neftune_hook(model: Any, alpha: float) -> Any:
 
 
 @torch.inference_mode()
+@torch.compiler.disable
 def eval_sft_val(
     model: Any,
     val_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
