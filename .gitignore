@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store
+
+# Large data & model weights
+data/
+checkpoints/
+cache/
+logs/
+*.parquet
+*.tar.gz
+*.safetensors
+*.bin
+*.gguf
+*.pt

@@ -1,0 +1,51 @@
+🦥 Unsloth: Will patch your computer to enable 2x faster free finetuning.
+🦥 Unsloth Zoo will now patch everything to make training faster!
+[eval] Loading model: unsloth/Qwen3.5-4B
+==((====))==  Unsloth 2026.12.3: Fast Qwen3_5 patching. Transformers: 5.24.0.
+   \\   /|    NVIDIA L4. Num GPUs = 1. Max memory: 22.034 GB. Platform: Linux.
+O^O/ \_/ \    Torch: 2.14.1+cu130. CUDA: 8.9. CUDA Toolkit: 13.0. Triton: 3.8.0
+\        /    Bfloat16 = TRUE. FA [Xformers = 0.0.35. FA2 = True]
+ "-____-"     Free license: http://github.com/unslothai/unsloth
+Unsloth: Fast downloading is enabled - ignore downloading bars which are red colored!
+Unsloth: QLoRA and full finetuning all not selected. Switching to 16bit LoRA.
+
+Loading weights:   0%|          | 0/723 [00:00<?, ?it/s]
+Loading weights:   0%|          | 1/723 [00:00<02:30,  4.81it/s]
+Loading weights:   4%|▎         | 27/723 [00:00<00:06, 105.49it/s]
+Loading weights:   7%|▋         | 47/723 [00:00<00:04, 135.73it/s]
+Loading weights:  11%|█         | 78/723 [00:00<00:03, 193.13it/s]
+Loading weights:  14%|█▍        | 100/723 [00:00<00:03, 182.70it/s]
+Loading weights:  18%|█▊        | 131/723 [00:00<00:02, 217.87it/s]
+Loading weights:  21%|██▏       | 155/723 [00:00<00:02, 205.40it/s]
+Loading weights:  25%|██▌       | 184/723 [00:00<00:02, 227.70it/s]
+Loading weights:  29%|██▉       | 208/723 [00:01<00:02, 211.13it/s]
+Loading weights:  33%|███▎      | 237/723 [00:01<00:02, 231.68it/s]
+Loading weights:  36%|███▌      | 262/723 [00:01<00:02, 217.56it/s]
+Loading weights:  40%|████      | 290/723 [00:01<00:01, 233.36it/s]
+Loading weights:  44%|████▎     | 315/723 [00:01<00:01, 218.00it/s]
+Loading weights:  47%|████▋     | 340/723 [00:01<00:01, 226.42it/s]
+Loading weights:  50%|█████     | 364/723 [00:01<00:01, 218.16it/s]
+Loading weights:  54%|█████▍    | 393/723 [00:01<00:01, 236.40it/s]
+Loading weights:  58%|█████▊    | 418/723 [00:02<00:01, 215.75it/s]
+Loading weights:  76%|███████▌  | 551/723 [00:02<00:00, 506.19it/s]
+Loading weights:  98%|█████████▊| 708/723 [00:02<00:00, 793.25it/s]
+Loading weights: 100%|██████████| 723/723 [00:02<00:00, 316.98it/s]
+/usr/local/lib/python3.13/dist-packages/transformers/models/qwen2_vl/image_processing_qwen2_vl.py:129: FutureWarning: Passing `min_pixels` and `max_pixels` to a processor call is deprecated and will be removed in v5.23. Pass in `size={'longest_edge': xxx, 'shortest_edge': xxx} to override the target size.`
+  warnings.warn(
+Unsloth: compiling each transformer block as one region (Qwen3_5DecoderLayer).
+[eval] Running 14 benchmarks (split=dev, max_samples=150)...
+  americasnlp2021_dev_es_to_nah        | n= 150 | chrF++= 7.43 | INALI-chrF++= 8.63 | BLEU= 1.40
+  americasnlp2021_dev_nah_to_es        | n= 150 | chrF++=14.66 | INALI-chrF++=14.66 | BLEU= 3.25
+  bouquet_dev_azz_to_en                | n= 150 | chrF++=17.72 | INALI-chrF++=17.72 | BLEU= 2.35
+  bouquet_dev_azz_to_es                | n= 150 | chrF++=20.66 | INALI-chrF++=20.66 | BLEU= 5.43
+  bouquet_dev_en_to_azz                | n= 150 | chrF++= 6.85 | INALI-chrF++= 7.93 | BLEU= 0.31
+  bouquet_dev_en_to_nhe                | n= 150 | chrF++= 8.80 | INALI-chrF++= 9.77 | BLEU= 0.52
+  bouquet_dev_en_to_nlv                | n= 150 | chrF++= 8.25 | INALI-chrF++= 9.63 | BLEU= 0.54
+  bouquet_dev_es_to_azz                | n= 150 | chrF++= 7.22 | INALI-chrF++= 8.57 | BLEU= 1.33
+  bouquet_dev_es_to_nhe                | n= 150 | chrF++= 7.72 | INALI-chrF++= 9.39 | BLEU= 0.86
+  bouquet_dev_es_to_nlv                | n= 150 | chrF++= 8.08 | INALI-chrF++= 9.68 | BLEU= 0.89
+  bouquet_dev_nhe_to_en                | n= 150 | chrF++=16.51 | INALI-chrF++=16.51 | BLEU= 2.23
+  bouquet_dev_nhe_to_es                | n= 150 | chrF++=15.83 | INALI-chrF++=15.83 | BLEU= 2.47
+  bouquet_dev_nlv_to_en                | n= 150 | chrF++=18.25 | INALI-chrF++=18.25 | BLEU= 2.31
+  bouquet_dev_nlv_to_es                | n= 150 | chrF++=18.07 | INALI-chrF++=18.07 | BLEU= 2.20
+[eval] DONE in 986.7s | ALL=12.58 | ->NAH=7.76 (INALI=9.09) | NAH->=17.39
