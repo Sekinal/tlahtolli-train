@@ -281,6 +281,8 @@ def main() -> None:
                 flush=True,
             )
         model.config.use_cache = True
+        if hasattr(model.config, "output_router_logits"):
+            model.config.output_router_logits = False
     else:
         tokenizer = AutoTokenizer.from_pretrained(args.model)
         model = Qwen3_5ForConditionalGeneration.from_pretrained(
@@ -291,6 +293,8 @@ def main() -> None:
             device_map="cuda",
         )
         model.config.use_cache = True
+        if hasattr(model.config, "output_router_logits"):
+            model.config.output_router_logits = False
         text_cfg = (
             model.config.get_text_config()
             if hasattr(model.config, "get_text_config")

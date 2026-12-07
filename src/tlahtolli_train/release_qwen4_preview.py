@@ -196,6 +196,8 @@ def export_vanilla_qwen4_hf(
     model.config.use_cache = True
     if hasattr(model.config, "output_router_logits"):
         model.config.output_router_logits = False
+    if hasattr(model.config, "output_router_logits"):
+        model.config.output_router_logits = False
     model.save_pretrained(
         export_dir,
         safe_serialization=True,
@@ -290,6 +292,8 @@ def main() -> None:
     load_qwen4_delta_checkpoint(model, args.delta_dir)
     n_merged = merge_qwen4_moe_rslora(model)
     model.config.use_cache = True
+    if hasattr(model.config, "output_router_logits"):
+        model.config.output_router_logits = False
     if hasattr(model, "generation_config") and model.generation_config is not None:
         model.generation_config.do_sample = False
         model.generation_config.temperature = None
