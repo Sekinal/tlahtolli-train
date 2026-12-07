@@ -26,6 +26,7 @@ import math
 import random
 import re
 import time
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -120,6 +121,11 @@ def _alpha_words(text: str) -> list[str]:
     return [w.lower() for w in _WORD_RE.findall(text)]
 
 
+def _norm_cmp(word: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", to_inali_norm(word))
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
 def compute_translation_reward(
     raw_completion: str,
     *,
@@ -162,12 +168,11 @@ def compute_translation_reward(
     if src_lang == "nah" and tgt_lang in ("es", "en"):
         # Directly penalize copying long untranslated Nahuatl compounds (e.g. ajacatlakatl)
         # that do NOT legitimately appear in the human reference!
-        long_src = {w for w in src_words if len(w) >= 6 and w not in ref_word_set}
+        ref_norm_set = {_norm_cmp(w) for w in ref_word_set}
+        long_src = {w for w in src_words if len(w) >= 6 and _norm_cmp(w) not in ref_norm_set}
         if long_src:
-            pred_norm_set = {to_inali_norm(w) for w in pred_words}
-            leaked = sum(
-                1 for w in long_src if (w in pred_words or to_inali_norm(w) in pred_norm_set)
-            )
+            pred_norm_set = {_norm_cmp(w) for w in pred_words}
+            leaked = sum(1 for w in long_src if _norm_cmp(w) in pred_norm_set)
             leak_frac = leaked / float(len(long_src))
             purity = max(0.0, 1.0 - 1.2 * leak_frac)
     elif tgt_lang == "nah":
