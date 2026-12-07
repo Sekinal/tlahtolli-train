@@ -2,15 +2,18 @@
 
 Implements 2025-2026 frontier SFT breakthroughs on our 1.08 PFLOPS Blackwell stack:
   1. Zero Cross-Turn Gated DeltaNet Bleed: Length-bucketed dynamic batching (`128/256/512/1024`
-     compiled buckets, 1 turn per row — exact match to single-turn inference!).
-  2. ICLR 2026 Dynamic Fine-Tuning (`--loss-type dft`, arXiv:2508.05629) OR Standard CE:
-     `loss = stopgrad(p_theta(y_t)) * (-log p_theta(y_t))` via memory-efficient chunked vocab!
-  3. Tulu-3 / OLMo-2 Sample-Level Loss Averaging + Token-Balanced Replay (`--replay-token-ratio`):
-     Fixes the ~75% English/Spanish replay gradient robbery by budgeting replay strictly by
-     assistant token count (default 10%) and averaging loss per sequence.
-  4. NEFTune (`--neftune-alpha 5.0`, ICLR 2024): Training-only embedding noise for OOD gain.
-  5. Optional Phase-2B Low-LR Gold Living-Variant Polish (`--polish-parquet`) + Muon/AdamW + MXFP8
-     + clean HuggingFace bf16 safetensors export.
+     compiled buckets, 1 turn per row, SDPA-safe padded dummy rows, exact sequence-weighted
+     gradient accumulation across heterogeneous buckets!).
+  2. Memory-Checkpointed Chunked CE / ICLR 2026 Dynamic Fine-Tuning (`--loss-type dft` /
+     `dft_smooth` / `ce`, arXiv:2508.05629) with `nll.clamp(max=100.0)` and zero VRAM spike.
+  3. FP32 Master Weights (`FP32MasterOptimizer`) around Muon/AdamW so low-LR SFT updates
+     (`lr=1.5e-5..4e-5`) and weight decay never underflow bf16 ULP!
+  4. Tulu-3 / OLMo-2 Sample-Level Loss Averaging + Token-Balanced Root-Turn ES/EN Replay
+     (`--replay-token-ratio 0.10`, `max_asst_words=80`, `oasst2` root/rank==0 + `aya_dataset`
+     ES fallback, stripped of `</think>` & refusal boilerplate).
+  5. NEFTune (`--neftune-alpha 5.0`, ICLR 2024): Training-only embedding noise for OOD gain.
+  6. Per-bucket held-out `val_sft` (`secular_mt`, `lexical_orth`, `all`) selecting best
+     checkpoint strictly on **`secular_mt`** + saving `stage2a_best` AND `polish_final`!
 """
 
 from __future__ import annotations
@@ -21,14 +24,10 @@ import math
 import random
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import polars as pl
-import torch
-import torch.nn.functional as F
-from datasets import load_dataset
-from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
 from tlahtolli_train.b300_engine import (
     build_frontier_optimizers,
@@ -36,6 +35,11 @@ from tlahtolli_train.b300_engine import (
     patch_qwen35_frontier_kernels,
     save_clean_bf16_checkpoint,
 )
+
+if TYPE_CHECKING:
+    import torch
+
+LossType = Literal["ce", "dft", "dft_smooth"]
 
 # Fixed compiled bucket lengths -> dynamic microbatch size (~12k-16k toks/microbatch, 0 bleed!)
 _BUCKETS: list[tuple[int, int]] = [
@@ -45,26 +49,35 @@ _BUCKETS: list[tuple[int, int]] = [
     (1024, 16),
 ]
 
+_REFUSAL_SUBSTRS = (
+    "as an ai",
+    "como modelo de lenguaje",
+    "como inteligencia artificial",
+    "</think>",
+    "<think>",
+)
 
-def _find_subseq(seq: list[int], sub: list[int], start: int = 0) -> int:
-    n, m = len(seq), len(sub)
-    if m == 0 or start + m > n:
-        return -1
-    first = sub[0]
-    for i in range(start, n - m + 1):
-        if seq[i] == first and seq[i : i + m] == sub:
-            return i
-    return -1
+
+def _is_clean_replay_turn(user_txt: str, asst_txt: str, *, max_asst_words: int = 80) -> bool:
+    if not (10 <= len(user_txt) <= 600):
+        return False
+    wc = len(asst_txt.split())
+    if not (3 <= wc <= max_asst_words):
+        return False
+    low = asst_txt.lower()
+    return not any(s in low for s in _REFUSAL_SUBSTRS)
 
 
 def load_token_budgeted_chat_replay(
     target_asst_tokens: int,
     tokenizer: Any,
     *,
-    max_asst_words: int = 160,
+    max_asst_words: int = 80,
     seed: int = 3407,
 ) -> list[list[dict[str, str]]]:
-    """Load clean 50/50 ES/EN chat replay capped strictly by ASSISTANT TOKEN budget."""
+    """Load clean 50/50 ES/EN single-turn chat replay capped strictly by ASSISTANT TOKEN budget."""
+    from datasets import load_dataset
+
     if target_asst_tokens <= 0:
         return []
     es_budget = target_asst_tokens // 2
@@ -75,24 +88,37 @@ def load_token_budgeted_chat_replay(
         f"[replay] Loading token-budgeted ES/EN chat replay (~{target_asst_tokens:,} asst toks)...",
         flush=True,
     )
-    # 1. Spanish replay from oasst2
+    # 1. Spanish root-turn replay from OpenAssistant/oasst2 (rank==0, root prompter only!)
     es_toks = 0
     try:
         ds_es = load_dataset("OpenAssistant/oasst2", split="train")
         by_id: dict[str, dict[str, Any]] = {
-            str(r["message_id"]): r for r in ds_es if r.get("lang") == "es" and not r.get("deleted")
+            str(r["message_id"]): r
+            for r in ds_es
+            if r.get("lang") == "es"
+            and not r.get("deleted")
+            and r.get("review_result") is not False
         }
         es_pairs: list[list[dict[str, str]]] = []
         for r in by_id.values():
-            if r.get("role") == "assistant" and r.get("parent_id") in by_id:
-                parent = by_id[str(r["parent_id"])]
-                if parent.get("role") == "prompter":
-                    u = str(parent.get("text") or "").strip()
-                    a = str(r.get("text") or "").strip()
-                    if 10 <= len(u) <= 800 and 3 <= len(a.split()) <= max_asst_words:
-                        es_pairs.append(
-                            [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
-                        )
+            if r.get("role") != "assistant":
+                continue
+            rank = r.get("rank")
+            if rank is not None and rank != 0:
+                continue
+            pid = r.get("parent_id")
+            if pid not in by_id:
+                continue
+            parent = by_id[str(pid)]
+            # Strict root-turn filter: parent must be a root prompter (no missing prior context!)
+            if parent.get("role") != "prompter" or parent.get("parent_id") is not None:
+                continue
+            u = str(parent.get("text") or "").strip()
+            a = str(r.get("text") or "").strip()
+            if _is_clean_replay_turn(u, a, max_asst_words=max_asst_words):
+                es_pairs.append(
+                    [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
+                )
         rng = random.Random(seed)
         rng.shuffle(es_pairs)
         for msgs in es_pairs:
@@ -101,11 +127,41 @@ def load_token_budgeted_chat_replay(
             es_toks += nt
             if es_toks >= es_budget:
                 break
-        print(f"[replay] Loaded {len(out):,} ES chat turns ({es_toks:,} asst toks)", flush=True)
+        print(
+            f"[replay] Loaded {len(out):,} ES oasst2 root turns ({es_toks:,} asst toks)",
+            flush=True,
+        )
     except Exception as exc:
         print(f"[replay] WARNING: oasst2 ES failed ({exc})", flush=True)
 
-    # 2. English replay from ultrachat_200k
+    # 1b. CohereLabs/aya_dataset Spanish top-up if oasst2 root turns fell short of es_budget
+    if es_toks < es_budget:
+        aya_start = len(out)
+        try:
+            ds_aya = load_dataset("CohereLabs/aya_dataset", split="train", streaming=True)
+            ds_aya = ds_aya.shuffle(seed=seed + 5, buffer_size=2000)
+            for r in ds_aya:
+                if str(r.get("language_code") or "").lower() != "spa":
+                    continue
+                u = str(r.get("inputs") or "").strip()
+                a = str(r.get("targets") or "").strip()
+                if _is_clean_replay_turn(u, a, max_asst_words=max_asst_words):
+                    nt = len(tokenizer.encode(a, add_special_tokens=False))
+                    out.append(
+                        [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
+                    )
+                    es_toks += nt
+                    if es_toks >= es_budget:
+                        break
+            print(
+                f"[replay] Topped up +{len(out) - aya_start:,} ES aya turns "
+                f"(total ES={es_toks:,} asst toks)",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[replay] WARNING: aya_dataset ES top-up failed ({exc})", flush=True)
+
+    # 2. English root-turn replay from ultrachat_200k
     en_start = len(out)
     en_toks = 0
     try:
@@ -120,7 +176,7 @@ def load_token_budgeted_chat_replay(
             ):
                 u = str(msgs[0].get("content") or "").strip()
                 a = str(msgs[1].get("content") or "").strip()
-                if 10 <= len(u) <= 800 and 3 <= len(a.split()) <= max_asst_words:
+                if _is_clean_replay_turn(u, a, max_asst_words=max_asst_words):
                     nt = len(tokenizer.encode(a, add_special_tokens=False))
                     out.append(
                         [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
@@ -144,46 +200,43 @@ def tokenize_sft_examples(
     *,
     max_seq_len: int = 1024,
 ) -> tuple[list[tuple[list[int], list[int]]], int]:
-    """Tokenize turns into (input_ids, labels) with exact Qwen3.5 non-thinking assistant masking."""
-    sample_txt = tokenizer.apply_chat_template(
-        messages_list[0], tokenize=False, add_generation_prompt=False, enable_thinking=False
-    )
-    resp_marker = (
-        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        if "<|im_start|>assistant\n<think>\n\n</think>\n\n" in sample_txt
-        else "<|im_start|>assistant\n"
-    )
-    user_marker = "<|im_start|>user\n"
-    resp_ids = tokenizer.encode(resp_marker, add_special_tokens=False)
-    user_ids = tokenizer.encode(user_marker, add_special_tokens=False)
+    """Tokenize single-turn SFT examples with exact `prompt + answer + [eos_id]` masking.
 
+    Guarantees:
+      - Zero dependence on fragile subsequence search.
+      - Never supervises trailing `\\n` after `<|im_end|>`.
+      - Skips examples exceeding `max_seq_len` so we never train a turn missing `<|im_end|>`.
+    """
+    if not messages_list:
+        return [], 0
+
+    eos_id = getattr(tokenizer, "eos_token_id", None)
     examples: list[tuple[list[int], list[int]]] = []
     total_asst_toks = 0
 
     for msgs in messages_list:
-        txt = tokenizer.apply_chat_template(
-            msgs, tokenize=False, add_generation_prompt=False, enable_thinking=False
-        )
-        ids = tokenizer.encode(txt, add_special_tokens=False)[:max_seq_len]
-        if len(ids) < 8:
+        if len(msgs) < 2:
             continue
-        labels = [-100] * len(ids)
-        pos = 0
-        asst_cnt = 0
-        while True:
-            r_idx = _find_subseq(ids, resp_ids, pos)
-            if r_idx < 0:
-                break
-            ans_start = r_idx + len(resp_ids)
-            next_u = _find_subseq(ids, user_ids, ans_start)
-            ans_end = next_u if next_u >= 0 else len(ids)
-            for j in range(ans_start, ans_end):
-                labels[j] = ids[j]
-                asst_cnt += 1
-            pos = ans_end
-        if asst_cnt > 0:
-            examples.append((ids, labels))
-            total_asst_toks += asst_cnt
+        user_msg = msgs[0]
+        asst_txt = str(msgs[1].get("content") or "").strip()
+        if not asst_txt:
+            continue
+
+        prompt_txt = tokenizer.apply_chat_template(
+            [user_msg], tokenize=False, add_generation_prompt=True, enable_thinking=False
+        )
+        p_ids: list[int] = list(tokenizer.encode(prompt_txt, add_special_tokens=False))
+        a_ids: list[int] = list(tokenizer.encode(asst_txt, add_special_tokens=False))
+        if eos_id is not None:
+            a_ids.append(int(eos_id))
+
+        ids = p_ids + a_ids
+        if len(ids) < 8 or len(ids) > max_seq_len or not a_ids:
+            continue
+
+        labels = ([-100] * len(p_ids)) + a_ids
+        examples.append((ids, labels))
+        total_asst_toks += len(a_ids)
 
     return examples, total_asst_toks
 
@@ -193,24 +246,36 @@ def build_bucketed_batches(
     pad_id: int,
     *,
     bs_scale: float = 1.0,
-    drop_last: bool = True,
+    drop_last: bool = False,
+    pad_to_fixed_bs: bool = True,
     seed: int = 3407,
-) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Group examples into exact compiled buckets (128/256/512/1024), 1 turn/row (ZERO bleed!)."""
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]:
+    """Group examples into compiled buckets (128/256/512/1024), returning `(x, y, m, n_real_seqs)`.
+
+    When `pad_to_fixed_bs=True` and `drop_last=False`, padded tail dummy rows receive
+    `m[row_i, 0] = 1` with `y[row_i] = -100` so SDPA never receives an all-zero mask (`NaN`)
+    while contributing exact `0.0` to loss and gradients!
+    """
+    import torch
+
+    if not examples:
+        return []
+
     rng = random.Random(seed)
     by_bucket: dict[int, list[tuple[list[int], list[int]]]] = {blen: [] for blen, _ in _BUCKETS}
     for ids, lbl in examples:
-        L = len(ids)
+        seq_l = len(ids)
         placed = False
         for blen, _ in _BUCKETS:
-            if blen >= L:
+            if blen >= seq_l:
                 by_bucket[blen].append((ids, lbl))
                 placed = True
                 break
         if not placed:
-            by_bucket[_BUCKETS[-1][0]].append((ids[: _BUCKETS[-1][0]], lbl[: _BUCKETS[-1][0]]))
+            max_b = _BUCKETS[-1][0]
+            by_bucket[max_b].append((ids[:max_b], lbl[:max_b]))
 
-    batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
     for blen, base_bs in _BUCKETS:
         grp = by_bucket[blen]
         if not grp:
@@ -221,18 +286,48 @@ def build_bucketed_batches(
             chunk = grp[i : i + bs]
             if drop_last and len(chunk) < bs:
                 continue
-            x = torch.full((bs, blen), pad_id, dtype=torch.long)
-            y = torch.full((bs, blen), -100, dtype=torch.long)
-            m = torch.zeros((bs, blen), dtype=torch.long)
+            alloc_bs = bs if pad_to_fixed_bs else len(chunk)
+            x = torch.full((alloc_bs, blen), pad_id, dtype=torch.long)
+            y = torch.full((alloc_bs, blen), -100, dtype=torch.long)
+            m = torch.zeros((alloc_bs, blen), dtype=torch.long)
             for row_i, (ids, lbl) in enumerate(chunk):
                 ln = len(ids)
                 x[row_i, :ln] = torch.tensor(ids, dtype=torch.long)
                 y[row_i, :ln] = torch.tensor(lbl, dtype=torch.long)
                 m[row_i, :ln] = 1
-            batches.append((x, y, m))
+            # SDPA NaN guard for padded dummy rows when pad_to_fixed_bs=True
+            for dummy_i in range(len(chunk), alloc_bs):
+                m[dummy_i, 0] = 1
+            batches.append((x, y, m, len(chunk)))
 
     rng.shuffle(batches)
     return batches
+
+
+def _chunked_vocab_loss(
+    active_h_chunk: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    active_y_chunk: torch.Tensor,
+    tok_w_chunk: torch.Tensor,
+    loss_type: LossType,
+) -> torch.Tensor:
+    """Single checkpointable lm_head chunk so [chunk, 248320] FP32 logits are freed immediately."""
+    import torch
+    import torch.nn.functional as F
+
+    logits = F.linear(active_h_chunk, lm_head_weight).float()
+    nll = F.cross_entropy(logits, active_y_chunk, reduction="none").clamp(max=100.0)
+    if loss_type == "dft":
+        prob = torch.exp(-nll).detach()
+        per_tok = prob * nll
+    elif loss_type == "dft_smooth":
+        prob = torch.exp(-nll).detach()
+        per_tok = (0.15 + 0.85 * prob) * nll
+    elif loss_type == "ce":
+        per_tok = nll
+    else:
+        raise ValueError(f"Unknown loss_type={loss_type!r}; choose 'ce', 'dft', or 'dft_smooth'")
+    return (per_tok * tok_w_chunk).sum()
 
 
 def compute_sample_balanced_sft_loss(
@@ -240,62 +335,75 @@ def compute_sample_balanced_sft_loss(
     lm_head_weight: torch.Tensor,
     labels: torch.Tensor,
     *,
-    loss_type: str = "dft",
+    loss_type: LossType = "ce",
     sample_balanced: bool = True,
     chunk_tokens: int = 2048,
 ) -> torch.Tensor:
-    """Memory-efficient chunked CE / ICLR-2026 DFT loss with exact sample-level averaging.
+    """Memory-checkpointed chunked CE / ICLR-2026 DFT loss with exact sample-level averaging.
 
-    Never materializes the full [B*T, 248320] logit matrix! Only projects active supervised
-    assistant tokens (~10-25% of tokens in a batch!), making it both blazing fast and low VRAM.
+    Only projects active supervised assistant tokens (~10-25% of batch) and checkpoints each
+    2048-token chunk so FP32 `[2048, 248320]` logits never accumulate across chunks in VRAM!
     """
-    shift_h = hidden[:, :-1, :]  # [B, T-1, H]
-    shift_y = labels[:, 1:]  # [B, T-1]
+    import torch
+    from torch.utils.checkpoint import checkpoint
 
-    valid_mask = shift_y != -100  # [B, T-1]
-    seq_counts = valid_mask.sum(dim=1)  # [B]
-    valid_seqs = seq_counts > 0
-    n_valid_seqs = int(valid_seqs.sum().item())
+    if loss_type not in ("ce", "dft", "dft_smooth"):
+        raise ValueError(f"Unknown loss_type={loss_type!r}; choose 'ce', 'dft', or 'dft_smooth'")
+
+    shift_h = hidden[:, :-1, :]
+    shift_y = labels[:, 1:]
+
+    valid_mask = shift_y != -100
+    seq_counts = valid_mask.sum(dim=1)
+    n_valid_seqs = int((seq_counts > 0).sum().item())
     if n_valid_seqs == 0:
-        return hidden.sum() * 0.0
+        return hidden.float().sum() * 0.0
 
-    # Gather ONLY supervised assistant tokens -> huge speedup on 248k-vocab lm_head!
     row_idx, col_idx = torch.nonzero(valid_mask, as_tuple=True)
-    active_h = shift_h[row_idx, col_idx]  # [N_active, H]
-    active_y = shift_y[row_idx, col_idx]  # [N_active]
+    active_h = shift_h[row_idx, col_idx]
+    active_y = shift_y[row_idx, col_idx]
 
     if sample_balanced:
-        # Each supervised token in sequence i gets weight 1 / (seq_counts[i] * n_valid_seqs)
-        # -> exact sample-level averaging (Tulu-3 / OLMo-2)!
         tok_weights = 1.0 / (seq_counts[row_idx].to(torch.float32) * float(n_valid_seqs))
     else:
         tok_weights = torch.full(
-            (active_y.numel(),), 1.0 / max(1, active_y.numel()), device=hidden.device
+            (active_y.numel(),),
+            1.0 / max(1, active_y.numel()),
+            device=hidden.device,
+            dtype=torch.float32,
         )
 
     total_loss = hidden.new_zeros((), dtype=torch.float32)
     n_act = active_y.numel()
+    use_ckpt = torch.is_grad_enabled() and (active_h.requires_grad or lm_head_weight.requires_grad)
+
     for start in range(0, n_act, chunk_tokens):
         end = min(start + chunk_tokens, n_act)
-        logits = F.linear(active_h[start:end], lm_head_weight).float()
-        nll = F.cross_entropy(logits, active_y[start:end], reduction="none")
-        if loss_type == "dft":
-            # ICLR 2026 Dynamic Fine-Tuning: L = stopgrad(p_theta) * (-log p_theta)
-            prob = torch.exp(-nll).detach()
-            per_tok = prob * nll
-        elif loss_type == "dft_smooth":
-            # Rare-morpheme-safe DFT: 0.15 floor keeps rare roots while cutting noise 6.7x
-            prob = torch.exp(-nll).detach()
-            per_tok = (0.15 + 0.85 * prob) * nll
+        h_c = active_h[start:end]
+        y_c = active_y[start:end]
+        w_c = tok_weights[start:end]
+        if use_ckpt:
+            c_loss = checkpoint(
+                _chunked_vocab_loss,
+                h_c,
+                lm_head_weight,
+                y_c,
+                w_c,
+                loss_type,
+                use_reentrant=False,
+            )
+            assert isinstance(c_loss, torch.Tensor)
+            total_loss = total_loss + c_loss
         else:
-            per_tok = nll
-        total_loss = total_loss + (per_tok * tok_weights[start:end]).sum()
+            total_loss = total_loss + _chunked_vocab_loss(h_c, lm_head_weight, y_c, w_c, loss_type)
 
     return total_loss
 
 
 def attach_neftune_hook(model: Any, alpha: float) -> Any:
     """Attach ICLR 2024 NEFTune training-only uniform noise hook to embed_tokens."""
+    import torch
+
     if alpha <= 0.0:
         return None
     emb = model.model.language_model.embed_tokens
@@ -311,35 +419,81 @@ def attach_neftune_hook(model: Any, alpha: float) -> Any:
     return emb.register_forward_hook(_hook)
 
 
-@torch.inference_mode()
-def eval_sft_val(
+def eval_sft_val_buckets(
     model: Any,
-    val_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
-) -> float:
-    """Evaluate exact sample-balanced standard CE loss on held-out val_sft."""
+    val_buckets: dict[str, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]],
+) -> dict[str, float]:
+    """Evaluate exact sample-balanced standard CE loss per bucket (`secular_mt`, `all`, etc.)."""
+    import torch
+
     model.eval()
-    tot_loss = 0.0
-    tot_n = 0
-    with torch.compiler.set_stance("force_eager"):
-        for x, y, m in val_batches:
-            x = x.to("cuda", non_blocking=True)
-            y = y.to("cuda", non_blocking=True)
-            m = m.to("cuda", non_blocking=True)
-            out = model.model(input_ids=x, attention_mask=m, use_cache=False)
-            loss = compute_sample_balanced_sft_loss(
-                out[0], model.lm_head.weight, y, loss_type="ce", sample_balanced=True
-            )
-            n_valid = int(((y[:, 1:] != -100).sum(dim=1) > 0).sum().item())
-            tot_loss += float(loss.item()) * n_valid
-            tot_n += n_valid
+    metrics: dict[str, float] = {}
+    all_loss = 0.0
+    all_n = 0
+
+    with torch.inference_mode(), torch.compiler.set_stance("force_eager"):
+        for bkt, batches in sorted(val_buckets.items()):
+            bl = 0.0
+            bn = 0
+            for x, y, m, _n_real in batches:
+                x_g = x.to("cuda", non_blocking=True)
+                y_g = y.to("cuda", non_blocking=True)
+                m_g = m.to("cuda", non_blocking=True)
+                out = model.model(input_ids=x_g, attention_mask=m_g, use_cache=False)
+                loss = compute_sample_balanced_sft_loss(
+                    out[0], model.lm_head.weight, y_g, loss_type="ce", sample_balanced=True
+                )
+                n_valid = int(((y_g[:, 1:] != -100).sum(dim=1) > 0).sum().item())
+                bl += float(loss.item()) * n_valid
+                bn += n_valid
+            metrics[bkt] = round(bl / max(1, bn), 4)
+            all_loss += bl
+            all_n += bn
+
+    metrics["all"] = round(all_loss / max(1, all_n), 4)
     model.train()
     torch.cuda.empty_cache()
-    return round(tot_loss / max(1, tot_n), 4)
+    return metrics
+
+
+def _repeat_batches_for_epochs(
+    examples: list[tuple[list[int], list[int]]],
+    pad_id: int,
+    *,
+    epochs: float,
+    bs_scale: float,
+    seed: int,
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]:
+    """Build exact fractional/multi-epoch bucketed batches (supports any `epochs > 0`)."""
+    if not examples or epochs <= 0:
+        return []
+    first = build_bucketed_batches(
+        examples, pad_id, bs_scale=bs_scale, drop_last=False, pad_to_fixed_bs=True, seed=seed
+    )
+    target = max(1, round(len(first) * epochs))
+    out = list(first)
+    rep = 1
+    while len(out) < target:
+        out.extend(
+            build_bucketed_batches(
+                examples,
+                pad_id,
+                bs_scale=bs_scale,
+                drop_last=False,
+                pad_to_fixed_bs=True,
+                seed=seed + rep,
+            )
+        )
+        rep += 1
+    return out[:target]
 
 
 def main() -> None:
+    import torch
+    from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+
     parser = argparse.ArgumentParser(
-        description="Frontier Blackwell Stage-2 SFT v3 (Zero-Bleed Buckets + DFT + Sample-Balanced)"
+        description="Frontier Blackwell Stage-2 SFT v3 (Zero-Bleed + FP32 Master + DFT/CE)"
     )
     parser.add_argument("--stage1-model", type=str, required=True)
     parser.add_argument("--train-parquet", type=Path, required=True)
@@ -353,6 +507,7 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--polish-epochs", type=float, default=0.25)
+    parser.add_argument("--max-steps", type=int, default=-1)
     parser.add_argument("--replay-token-ratio", type=float, default=0.10)
     parser.add_argument("--loss-type", choices=["dft", "dft_smooth", "ce"], default="ce")
     parser.add_argument(
@@ -361,6 +516,9 @@ def main() -> None:
     parser.add_argument("--neftune-alpha", type=float, default=5.0)
     parser.add_argument("--precision", choices=["mxfp8", "fp8", "bf16"], default="mxfp8")
     parser.add_argument("--no-compile", dest="use_compile", action="store_false", default=True)
+    parser.add_argument(
+        "--no-fp32-master", dest="fp32_master_weights", action="store_false", default=True
+    )
     parser.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
     parser.add_argument("--lr", type=float, default=4.0e-5)
     parser.add_argument("--adam-lr", type=float, default=1.5e-5)
@@ -381,13 +539,14 @@ def main() -> None:
     print(
         f"[frontier_sft_v3] Model={args.stage1_model} | loss={args.loss_type} | "
         f"sample_bal={args.sample_balanced} | neftune={args.neftune_alpha} | "
-        f"opt={args.optimizer} | prec={args.precision}",
+        f"opt={args.optimizer} | prec={args.precision} | fp32_master={args.fp32_master_weights}",
         flush=True,
     )
     tokenizer = AutoTokenizer.from_pretrained(args.stage1_model)
-    pad_id = tokenizer.pad_token_id
-    if pad_id is None:
-        pad_id = tokenizer.eos_token_id
+    pad_id_raw = tokenizer.pad_token_id
+    if pad_id_raw is None:
+        pad_id_raw = tokenizer.eos_token_id
+    pad_id = int(pad_id_raw)
 
     train_msgs: list[list[dict[str, str]]] = pl.read_parquet(str(args.train_parquet))[
         "messages"
@@ -418,34 +577,39 @@ def main() -> None:
     else:
         all_examples = nah_examples
 
-    val_msgs: list[list[dict[str, str]]] = pl.read_parquet(str(args.val_parquet))[
-        "messages"
-    ].to_list()
-    val_examples, _ = tokenize_sft_examples(val_msgs, tokenizer, max_seq_len=args.max_seq_length)
-    # Match exact training bucket shapes (zero extra torch.compile recompilations!)
-    val_batches = build_bucketed_batches(
-        val_examples, pad_id, bs_scale=args.bs_scale, drop_last=False, seed=args.seed
-    )
+    # Build per-bucket held-out validation sets (`secular_mt` is our primary selection key!)
+    vdf = pl.read_parquet(str(args.val_parquet))
+    val_by_bkt_msgs: dict[str, list[list[dict[str, str]]]] = {}
+    for row in vdf.iter_rows(named=True):
+        bkt = str(row.get("bucket") or row.get("task") or "secular_mt")
+        val_by_bkt_msgs.setdefault(bkt, []).append(row["messages"])
+    val_buckets: dict[str, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]] = {}
+    for bkt, msgs_list in sorted(val_by_bkt_msgs.items()):
+        vex, _ = tokenize_sft_examples(msgs_list, tokenizer, max_seq_len=args.max_seq_length)
+        if vex:
+            # Eager eval uses exact chunk sizes (no dummy rows needed!)
+            val_buckets[bkt] = build_bucketed_batches(
+                vex,
+                pad_id,
+                bs_scale=args.bs_scale,
+                drop_last=False,
+                pad_to_fixed_bs=False,
+                seed=args.seed,
+            )
+    sel_key = "secular_mt" if "secular_mt" in val_buckets else "all"
 
     # Build Phase-2A batches + optional Phase-2B gold living-variant polish batches
-    main_batches = build_bucketed_batches(
-        all_examples, pad_id, bs_scale=args.bs_scale, seed=args.seed
+    main_batches = _repeat_batches_for_epochs(
+        all_examples, pad_id, epochs=args.epochs, bs_scale=args.bs_scale, seed=args.seed
     )
-    n_main_batches = round(len(main_batches) * args.epochs)
-    if n_main_batches > len(main_batches):
-        extra = build_bucketed_batches(
-            all_examples, pad_id, bs_scale=args.bs_scale, seed=args.seed + 1
-        )
-        main_batches = (main_batches + extra)[:n_main_batches]
-    else:
-        main_batches = main_batches[:n_main_batches]
 
-    polish_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    polish_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
     if args.polish_parquet is not None and args.polish_parquet.exists() and args.polish_epochs > 0:
         p_msgs = pl.read_parquet(str(args.polish_parquet))["messages"].to_list()
         p_ex, _ = tokenize_sft_examples(p_msgs, tokenizer, max_seq_len=args.max_seq_length)
-        pb = build_bucketed_batches(p_ex, pad_id, bs_scale=args.bs_scale, seed=args.seed + 7)
-        polish_batches = pb[: max(1, round(len(pb) * args.polish_epochs))]
+        polish_batches = _repeat_batches_for_epochs(
+            p_ex, pad_id, epochs=args.polish_epochs, bs_scale=args.bs_scale, seed=args.seed + 7
+        )
         print(
             f"[frontier_sft_v3] Phase-2B Gold Polish: {len(polish_batches):,} microbatches "
             f"({args.polish_epochs:.2f} ep)",
@@ -453,7 +617,8 @@ def main() -> None:
         )
 
     all_microbatches = main_batches + polish_batches
-    total_steps = max(1, len(all_microbatches) // args.grad_accum)
+    natural_steps = max(1, len(all_microbatches) // args.grad_accum)
+    total_steps = min(natural_steps, args.max_steps) if args.max_steps > 0 else natural_steps
     polish_start_step = len(main_batches) // args.grad_accum
 
     model = Qwen3_5ForConditionalGeneration.from_pretrained(
@@ -466,7 +631,6 @@ def main() -> None:
     model.train()
     model.config.use_cache = False
 
-    # Use our frontier kernels (skip Liger CE patch since we run chunked sample-balanced CE/DFT)
     kernel_info = patch_qwen35_frontier_kernels(
         model,
         precision=args.precision,
@@ -478,27 +642,27 @@ def main() -> None:
     neft_handle = attach_neftune_hook(model, args.neftune_alpha)
     print(f"[frontier_sft_v3] Kernels wired: {json.dumps(kernel_info)}", flush=True)
 
-    optimizers, base_lrs, opt_counts = build_frontier_optimizers(
+    opt_wrap, opt_counts = build_frontier_optimizers(
         model,
         optimizer=args.optimizer,
         lr=args.lr,
         adam_lr=args.adam_lr,
         embed_lr=args.embed_lr,
         weight_decay=args.weight_decay,
+        fp32_master_weights=args.fp32_master_weights,
     )
     print(f"[frontier_sft_v3] Optimizers: {json.dumps(opt_counts)}", flush=True)
-    all_params = [p for p in model.parameters() if p.requires_grad]
 
-    pre_val = eval_sft_val(model, val_batches)
+    pre_val = eval_sft_val_buckets(model, val_buckets)
+    best_val = pre_val[sel_key]
     print(
-        f"[frontier_sft_v3] Pre-SFT val_sft={pre_val:.4f} | total_steps={total_steps:,} "
-        f"(polish_start={polish_start_step:,})",
+        f"[frontier_sft_v3] Pre-SFT val={json.dumps(pre_val)} (selecting on {sel_key}) | "
+        f"total_steps={total_steps:,} (polish_start={polish_start_step:,})",
         flush=True,
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    best_val = pre_val
-    val_hist: list[dict[str, Any]] = [{"step": 0, "val_sft": pre_val}]
+    val_hist: list[dict[str, Any]] = [{"step": 0, **pre_val}]
     t_win = time.perf_counter()
     toks_win = 0
     loss_win = 0.0
@@ -508,37 +672,37 @@ def main() -> None:
         mult = lr_schedule_multiplier(
             step - 1, total_steps, schedule="cosine", warmup_frac=0.05, min_ratio=0.05
         )
-        for opt, grp_idx, base_lr in base_lrs:
-            opt.param_groups[grp_idx]["lr"] = base_lr * mult
+        opt_wrap.set_lr_multiplier(mult)
+        opt_wrap.zero_grad()
 
-        for opt in optimizers:
-            opt.zero_grad(set_to_none=True)
+        # Sequence-count-weighted gradient accumulation across variable-BS buckets (fixes C3!)
+        step_mbs = [
+            all_microbatches[(step - 1) * args.grad_accum + g] for g in range(args.grad_accum)
+        ]
+        tot_step_seqs = max(1, sum(mb[3] for mb in step_mbs))
 
         step_loss = 0.0
-        for g in range(args.grad_accum):
-            mb_idx = (step - 1) * args.grad_accum + g
-            x, y, m = all_microbatches[mb_idx]
-            toks_win += int(m.sum().item())
-            x = x.pin_memory().to("cuda", non_blocking=True)
-            y = y.pin_memory().to("cuda", non_blocking=True)
-            m = m.pin_memory().to("cuda", non_blocking=True)
-            out = model.model(input_ids=x, attention_mask=m, use_cache=False)
+        for x, y, m, n_real in step_mbs:
+            toks_win += int(m[:n_real].sum().item())
+            mb_weight = float(n_real) / float(tot_step_seqs)
+            x_g = x.to("cuda", non_blocking=True)
+            y_g = y.to("cuda", non_blocking=True)
+            m_g = m.to("cuda", non_blocking=True)
+            out = model.model(input_ids=x_g, attention_mask=m_g, use_cache=False)
             loss = (
                 compute_sample_balanced_sft_loss(
                     out[0],
                     model.lm_head.weight,
-                    y,
+                    y_g,
                     loss_type=args.loss_type,
                     sample_balanced=args.sample_balanced,
                 )
-                / args.grad_accum
+                * mb_weight
             )
             loss.backward()
             step_loss += float(loss.item())
 
-        gn = float(torch.nn.utils.clip_grad_norm_(all_params, 1.0).item())
-        for opt in optimizers:
-            opt.step()
+        gn = opt_wrap.step(max_grad_norm=1.0)
 
         loss_win += step_loss
         steps_win += 1
@@ -566,23 +730,53 @@ def main() -> None:
             loss_win = 0.0
             steps_win = 0
 
+        did_pause = False
+        # Save Phase-2A end checkpoint before Phase-2B polish starts (for clean A/B comparison!)
+        if polish_batches and step == polish_start_step and step < total_steps:
+            s2a_dir = args.output_dir / "stage2a_end"
+            if neft_handle is not None:
+                neft_handle.remove()
+            save_clean_bf16_checkpoint(model, tokenizer, s2a_dir)
+            neft_handle = attach_neftune_hook(model, args.neftune_alpha)
+            print(f"[frontier_sft_v3] Saved Phase-2A end checkpoint -> {s2a_dir}", flush=True)
+            did_pause = True
+
         if step % args.eval_steps == 0 or step == total_steps:
-            v = eval_sft_val(model, val_batches)
-            val_hist.append({"step": step, "val_sft": v})
+            vm = eval_sft_val_buckets(model, val_buckets)
+            sel_v = vm[sel_key]
+            val_hist.append({"step": step, **vm})
             print(
-                f"[frontier_sft_v3] VAL step {step}: val_sft={v:.4f} (best={best_val:.4f})",
+                f"[frontier_sft_v3] VAL step {step}: val_sft={sel_v:.4f} "
+                f"(best={best_val:.4f}) | buckets={json.dumps(vm)}",
                 flush=True,
             )
-            if v < best_val:
-                best_val = v
+            if sel_v < best_val:
+                best_val = sel_v
                 if neft_handle is not None:
                     neft_handle.remove()
                 save_clean_bf16_checkpoint(model, tokenizer, args.output_dir)
                 neft_handle = attach_neftune_hook(model, args.neftune_alpha)
-                print(f"[frontier_sft_v3] New best saved -> {args.output_dir}", flush=True)
+                print(
+                    f"[frontier_sft_v3] New best ({sel_key}={best_val:.4f}) saved "
+                    f"-> {args.output_dir}",
+                    flush=True,
+                )
+            did_pause = True
+
+        if did_pause:
+            torch.cuda.synchronize()
+            t_win = time.perf_counter()
+            toks_win = 0
 
     if neft_handle is not None:
         neft_handle.remove()
+
+    # Always also save final post-polish weights so we can A/B test best vs polish_final on dev!
+    if polish_batches:
+        polish_dir = args.output_dir / "polish_final"
+        save_clean_bf16_checkpoint(model, tokenizer, polish_dir)
+        print(f"[frontier_sft_v3] Saved final post-polish weights -> {polish_dir}", flush=True)
+
     if not (args.output_dir / "config.json").exists():
         save_clean_bf16_checkpoint(model, tokenizer, args.output_dir)
 
@@ -591,12 +785,17 @@ def main() -> None:
         "stage1_model": args.stage1_model,
         "loss_type": args.loss_type,
         "sample_balanced": args.sample_balanced,
+        "fp32_master_weights": args.fp32_master_weights,
         "neftune_alpha": args.neftune_alpha,
         "optimizer": args.optimizer,
         "lr": args.lr,
+        "adam_lr": args.adam_lr,
+        "embed_lr": args.embed_lr,
         "total_steps": total_steps,
-        "pre_val_sft": pre_val,
-        "best_val_sft": best_val,
+        "polish_start_step": polish_start_step,
+        "selection_metric": sel_key,
+        "pre_val": pre_val,
+        "best_val_secular_mt": best_val,
         "val_history": val_hist,
         "elapsed_min": round((time.time() - t0) / 60.0, 2),
     }
@@ -604,7 +803,8 @@ def main() -> None:
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     print(
-        f"[frontier_sft_v3] DONE in {summary['elapsed_min']} min! best={best_val:.4f}", flush=True
+        f"[frontier_sft_v3] DONE in {summary['elapsed_min']} min! best({sel_key})={best_val:.4f}",
+        flush=True,
     )
 
 

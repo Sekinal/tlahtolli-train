@@ -111,16 +111,10 @@ def main() -> None:
         for r in rows:
             # Native NeuralTranslate format: raw source text as user turn for nah->es;
             # simple Spanish prompt for es->nah
-            user_txt = (
-                f"Traduce del español al náhuatl:\n{r['src']}"
-                if is_to_nah
-                else r["src"]
-            )
+            user_txt = f"Traduce del español al náhuatl:\n{r['src']}" if is_to_nah else r["src"]
             msgs = [{"role": "user", "content": user_txt}]
             prompts.append(
-                tokenizer.apply_chat_template(
-                    msgs, tokenize=False, add_generation_prompt=True
-                )
+                tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             )
 
         preds: list[str] = []

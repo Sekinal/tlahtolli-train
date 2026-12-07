@@ -1,7 +1,7 @@
 """Stage 1: Continued Pretraining (CPT) of Qwen3.5-4B with Unsloth bf16 High-Rank rsLoRA.
 
 Key architectural choices for Qwen3.5-4B:
-- `load_in_4bit=False` (bf16): avoids Gated DeltaNet quantization drift recommended against by Unsloth.
+- `load_in_4bit=False` (bf16): avoids Gated DeltaNet quantization drift (per Unsloth docs).
 - Targets ALL 12 text linear projections across both full_attention (8 layers) AND linear_attn
   Gated DeltaNet (24 layers) + MLP, plus `embed_tokens` (tied with `lm_head`) with differential LR.
 - Mixes ~15% clean Spanish & English replay streamed from HF to prevent catastrophic forgetting.
@@ -34,7 +34,11 @@ def load_es_en_replay(target_words: int, seed: int = 3407) -> list[dict[str, Any
     en_target = target_words - es_target
     rows: list[dict[str, Any]] = []
 
-    print(f"[replay] Streaming ES Wikipedia (~{es_target:,} w) + EN FineWeb-Edu (~{en_target:,} w)...", flush=True)
+    print(
+        f"[replay] Streaming ES Wikipedia (~{es_target:,} w) + "
+        f"EN FineWeb-Edu (~{en_target:,} w)...",
+        flush=True,
+    )
     try:
         ds_es = load_dataset("wikimedia/wikipedia", "20231101.es", split="train", streaming=True)
         ds_es = ds_es.shuffle(seed=seed, buffer_size=2000)
@@ -56,7 +60,10 @@ def load_es_en_replay(target_words: int, seed: int = 3407) -> list[dict[str, Any
                 break
         print(f"[replay] Loaded {len(rows):,} ES docs ({acc:,} words)", flush=True)
     except Exception as exc:
-        print(f"[replay] WARNING: ES Wikipedia stream failed ({exc}); continuing without ES replay", flush=True)
+        print(
+            f"[replay] WARNING: ES Wikipedia stream failed ({exc}); continuing without ES replay",
+            flush=True,
+        )
 
     en_start = len(rows)
     try:
@@ -81,7 +88,10 @@ def load_es_en_replay(target_words: int, seed: int = 3407) -> list[dict[str, Any
                 break
         print(f"[replay] Loaded {len(rows) - en_start:,} EN docs ({acc:,} words)", flush=True)
     except Exception as exc:
-        print(f"[replay] WARNING: EN FineWeb-Edu stream failed ({exc}); continuing without EN replay", flush=True)
+        print(
+            f"[replay] WARNING: EN FineWeb-Edu stream failed ({exc}); continuing without EN replay",
+            flush=True,
+        )
 
     return rows
 
@@ -129,12 +139,20 @@ def eval_per_bucket_loss(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 1: Qwen3.5-4B bf16 LoRA CPT on Tlahtolli v2.1")
+    parser = argparse.ArgumentParser(
+        description="Stage 1: Qwen3.5-4B bf16 LoRA CPT on Tlahtolli v2.1"
+    )
     parser.add_argument("--base-model", type=str, default="unsloth/Qwen3.5-4B")
-    parser.add_argument("--train-parquet", type=Path, default=Path("/content/data/stage1_cpt.parquet"))
+    parser.add_argument(
+        "--train-parquet", type=Path, default=Path("/content/data/stage1_cpt.parquet")
+    )
     parser.add_argument("--val-parquet", type=Path, default=Path("/content/data/val_cpt.parquet"))
-    parser.add_argument("--output-dir", type=Path, default=Path("/content/checkpoints/stage1_cpt_lora"))
-    parser.add_argument("--merged-dir", type=Path, default=Path("/content/checkpoints/stage1_cpt_merged"))
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path("/content/checkpoints/stage1_cpt_lora")
+    )
+    parser.add_argument(
+        "--merged-dir", type=Path, default=Path("/content/checkpoints/stage1_cpt_merged")
+    )
     parser.add_argument("--max-seq-length", type=int, default=2048)
     parser.add_argument("--lora-r", type=int, default=64)
     parser.add_argument("--lora-alpha", type=int, default=128)
@@ -143,7 +161,9 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--epochs", type=float, default=1.0)
-    parser.add_argument("--max-steps", type=int, default=-1, help=">0 overrides epochs (e.g. smoke test)")
+    parser.add_argument(
+        "--max-steps", type=int, default=-1, help=">0 overrides epochs (e.g. smoke test)"
+    )
     parser.add_argument("--replay-ratio", type=float, default=0.15)
     parser.add_argument("--grad-ckpt", choices=["none", "true", "unsloth"], default="unsloth")
     parser.add_argument("--optim", type=str, default="adamw_8bit")
@@ -173,13 +193,14 @@ def main() -> None:
     )
     if args.full_finetuning:
         print(
-            f"[stage1] FULL bf16 CPT enabled (grad_ckpt={gc_arg}, optim={args.optim}, lr={args.lr})",
+            f"[stage1] FULL bf16 CPT enabled (grad_ckpt={gc_arg}, "
+            f"optim={args.optim}, lr={args.lr})",
             flush=True,
         )
         if gc_arg is False and hasattr(model, "gradient_checkpointing_disable"):
             model.gradient_checkpointing_disable()
     else:
-        # All 12 text linear projections: full_attn (8 layers) + linear_attn Gated DeltaNet (24 layers) + MLP
+        # All 12 text linears: full_attn (8 layers) + linear_attn GDN (24 layers) + MLP
         target_modules = [
             "q_proj",
             "k_proj",
@@ -195,7 +216,7 @@ def main() -> None:
             "down_proj",
         ]
         if args.train_embeddings:
-            # Note: Qwen3.5-4B has tie_word_embeddings=True; Unsloth handles embed_tokens + lm_head cleanly
+            # Qwen3.5-4B has tie_word_embeddings=True; Unsloth handles embed_tokens + lm_head
             target_modules.extend(["embed_tokens", "lm_head"])
 
         print(
@@ -224,7 +245,7 @@ def main() -> None:
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
     print(
-        f"[stage1] Trainable params: {trainable:,} / {total:,} ({100*trainable/total:.2f}%) | "
+        f"[stage1] Trainable params: {trainable:,} / {total:,} ({100 * trainable / total:.2f}%) | "
         f"frozen_visual={frozen_vis:,}",
         flush=True,
     )
@@ -239,7 +260,10 @@ def main() -> None:
         train_ds = load_from_disk(str(train_cache))
         val_ds = load_from_disk(str(val_cache))
     else:
-        print(f"[stage1] Loading {args.train_parquet} and {args.val_parquet} (EOS={eos!r})...", flush=True)
+        print(
+            f"[stage1] Loading {args.train_parquet} and {args.val_parquet} (EOS={eos!r})...",
+            flush=True,
+        )
         train_raw = load_dataset("parquet", data_files=str(args.train_parquet), split="train")
         val_raw = load_dataset("parquet", data_files=str(args.val_parquet), split="train")
 
@@ -259,7 +283,10 @@ def main() -> None:
             train_ds.save_to_disk(str(train_cache))
             val_ds.save_to_disk(str(val_cache))
             print(f"[stage1] Cached datasets to {args.cache_dir}", flush=True)
-    print(f"[stage1] Final Stage-1 train docs: {len(train_ds):,} | val docs: {len(val_ds):,}", flush=True)
+    print(
+        f"[stage1] Final Stage-1 train docs: {len(train_ds):,} | val docs: {len(val_ds):,}",
+        flush=True,
+    )
 
     if args.skip_pre_val:
         pre_val: dict[str, float] = {}
@@ -346,14 +373,20 @@ def main() -> None:
 
     if not args.skip_merge:
         if args.full_finetuning:
-            print(f"[stage1] Full bf16 model already saved at {args.output_dir}; symlinking/copying to {args.merged_dir}", flush=True)
+            print(
+                f"[stage1] Full bf16 model already saved at {args.output_dir}; "
+                f"symlinking to {args.merged_dir}",
+                flush=True,
+            )
             args.merged_dir.parent.mkdir(parents=True, exist_ok=True)
             if args.merged_dir.exists() or args.merged_dir.is_symlink():
                 pass
             else:
                 args.merged_dir.symlink_to(args.output_dir.resolve())
         else:
-            print(f"[stage1] Merging Stage-1 CPT LoRA into bf16 at {args.merged_dir}...", flush=True)
+            print(
+                f"[stage1] Merging Stage-1 CPT LoRA into bf16 at {args.merged_dir}...", flush=True
+            )
             args.merged_dir.mkdir(parents=True, exist_ok=True)
             model.save_pretrained_merged(
                 str(args.merged_dir),

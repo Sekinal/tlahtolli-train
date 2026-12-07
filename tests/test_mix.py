@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import polars as pl
 
@@ -20,6 +20,9 @@ from tlahtolli_train.mix import (
     load_and_dedup_split,
     materialize_qwen35_bundle,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _sample_rows() -> list[dict[str, object]]:
@@ -84,14 +87,12 @@ def _sample_rows() -> list[dict[str, object]]:
             "tier": "cpt_mono",
             "src_lang": "nah",
             "tgt_lang": None,
-            "src_text": " ".join(
-                [
-                    "Tik ne techan Izalco nemit miak tajtaketzalis pal ne tutekuwan",
-                    "wan ne tunanwan kaj kichiwa ne atul wan ne tamal pal muchi",
-                    "ne techanchanejket ipal ne kuskatan wan ne kalpuli ipal ne",
-                    "shiwit yajki wan ne yankwik tunal nemi yek pal muchi ne",
-                    "pijpipil wan ne lamatzin wan ne chulujket tik ne mil.",
-                ]
+            "src_text": (
+                "Tik ne techan Izalco nemit miak tajtaketzalis pal ne tutekuwan "
+                "wan ne tunanwan kaj kichiwa ne atul wan ne tamal pal muchi "
+                "ne techanchanejket ipal ne kuskatan wan ne kalpuli ipal ne "
+                "shiwit yajki wan ne yankwik tunal nemi yek pal muchi ne "
+                "pijpipil wan ne lamatzin wan ne chulujket tik ne mil."
             ),
             "tgt_text": None,
             "variant": "ppl",

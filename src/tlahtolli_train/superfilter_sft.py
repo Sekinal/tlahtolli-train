@@ -1,15 +1,22 @@
-"""Frontier SFT Data Curation + Stage-1 CPT Perplexity Superfiltering (Mix v2.5 SFT).
+"""Frontier SFT Data Curation + Stage-1 CPT Perplexity Superfiltering (Mix v2.5 / v3 SFT).
 
 Fixes every structural issue discovered in Mix v2 SFT auditing:
   1. Drops broken mid-word `mono_continuation` turns.
-  2. Scrubs trailing footnote/bracket artifacts (`[`, `[1]`, stray markup) and bad length ratios.
-  3. Caps Classical `nci` to <=10% while gently balancing sparse living variants (`azz`, `nlv`,
-     `nhw`, `ngu`, `nch`, `ppl`, `nhe`).
-  4. Merges lossless ES->EN pivoted human-NAH turns (`~40k` bidirectional EN<->NAH).
-  5. Runs GLM-5 / ACL 2024 Superfiltering with our Stage-1 CPT model to drop the worst ~6%
-     highest-perplexity misaligned/corrupted MT rows per task, and writes both:
+  2. Preserves prompt newlines (`\\n`) while scrubbing trailing footnote/bracket artifacts
+     (`[`, `[1]`, stray URLs, `to .`/`ipan .`, leaked ALLCAPS dictionary headwords) and
+     target-language contamination (rejects >=30% ES/EN stopwords on `*_to_nah` targets).
+  3. Caps Classical `nci` ONLY on MT tasks (<=10%) without gutting `lexical_qa`, while gently
+     balancing sparse living variants (`azz`, `nlv`, `nhw`, `ngu`, `nch`, `ppl`, `ncl`, ...).
+  4. Preserves direction-specific tasks (`mt_pivot_en_to_nah`, `mt_pivot_en_from_nah`, and
+     direction-split `tail_variant_mt`) before per-task quantile superfiltering.
+  5. Harmonizes ~35% of MT prompt headers to match `eval_chrf.py` concise phrasing (decoupling
+     variant identity from orthography tag) + adds ~25% NAH-only deterministic `to_inali`
+     dual-view on gold living-variant `to_nah` turns (zero synthetic Nahuatl!).
+  6. Runs length-sorted right-padded Stage-1 CPT Superfiltering (w/ FLA 0.6.1 kernels,
+     `max_length=1024`) to drop the worst ~6% highest-perplexity misaligned/corrupted rows per
+     task, writing:
        - `stage2_sft_v3_curated.parquet` (broad ultra-clean multi-task SFT)
-       - `stage2_sft_v3_polish.parquet` (Phase-2B gold living-variant MT + EN<->NAH polish)
+       - `stage2_sft_v3_polish.parquet` (Phase-2B secular living-variant gold MT + EN<->NAH)
 """
 
 from __future__ import annotations
@@ -24,148 +31,320 @@ from typing import Any
 
 import numpy as np
 import polars as pl
-import torch
-from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+
+from tlahtolli_train.b300_engine import patch_qwen35_frontier_kernels
+from tlahtolli_train.orthography import to_inali
 
 _TRAILING_BRACKET_RE = re.compile(r"\s*(?:\[\d*\]?|\[)\s*$")
-_WS_RE = re.compile(r"\s+")
+_HORIZ_WS_RE = re.compile(r"[ \t]+")
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+_URL_RE = re.compile(r"https?://|www\.|<html", re.IGNORECASE)
+_LEAKED_HEADWORD_RE = re.compile(r"^[A-ZÁÉÍÓÚÑ]{3,}\s+(?:adj|adv|n|v|vt|vi|s|m|f)\.(?:\s|$)")
+_TRUNCATED_STUB_RE = re.compile(r"^(?:to|ipan|in|de|el|la)\s*\.$", re.IGNORECASE)
 
 _LIVING_BOOST_VARIANTS = frozenset({"azz", "nlv", "nhw", "ngu", "nch", "ppl", "ncl", "nhg", "nhx"})
 
+_ES_EN_STOPWORDS = frozenset(
+    {
+        # Spanish
+        "el",
+        "la",
+        "los",
+        "las",
+        "de",
+        "del",
+        "en",
+        "con",
+        "por",
+        "para",
+        "que",
+        "una",
+        "uno",
+        "unos",
+        "unas",
+        "es",
+        "son",
+        "esta",
+        "está",
+        "este",
+        "pero",
+        "como",
+        "cuando",
+        "donde",
+        "sobre",
+        "entre",
+        "también",
+        "porque",
+        "muy",
+        "todos",
+        "ellos",
+        "ellas",
+        "nosotros",
+        # English
+        "the",
+        "and",
+        "that",
+        "with",
+        "from",
+        "this",
+        "have",
+        "for",
+        "not",
+        "are",
+        "was",
+        "were",
+        "you",
+        "your",
+        "they",
+        "their",
+        "what",
+        "which",
+        "when",
+        "where",
+        "about",
+        "would",
+        "there",
+    }
+)
+
+_VARIANT_NAMES_ES = {
+    "nhe": "náhuatl de la Huasteca Oriental",
+    "azz": "náhuatl de la Sierra de Puebla",
+    "nlv": "náhuatl de Orizaba",
+    "nhw": "náhuatl de la Huasteca Occidental",
+    "ngu": "náhuatl de Guerrero",
+    "nch": "náhuatl de la Huasteca Central",
+    "ncx": "náhuatl de Puebla Central",
+    "ncj": "náhuatl del Norte de Puebla",
+    "nhi": "náhuatl de Zacatlán",
+    "ppl": "pipil (náwat)",
+    "ncl": "náhuatl de Michoacán",
+    "nhg": "náhuatl de Tetelcingo",
+}
+_VARIANT_NAMES_EN = {
+    "nhe": "Eastern Huasteca Nahuatl",
+    "azz": "Highland Puebla Nahuatl",
+    "nlv": "Orizaba Nahuatl",
+    "nhw": "Western Huasteca Nahuatl",
+    "ngu": "Guerrero Nahuatl",
+    "nch": "Central Huasteca Nahuatl",
+    "ncx": "Central Puebla Nahuatl",
+    "ncj": "Northern Puebla Nahuatl",
+    "nhi": "Zacatlán Nahuatl",
+    "ppl": "Pipil (Nawat)",
+    "ncl": "Michoacán Nahuatl",
+    "nhg": "Tetelcingo Nahuatl",
+}
+
 
 def clean_turn_text(text: str) -> str:
-    txt = _TRAILING_BRACKET_RE.sub("", text.strip())
-    txt = _WS_RE.sub(" ", txt).strip()
-    return txt
+    """Clean horizontal whitespace and trailing footnote brackets while preserving `\\n`."""
+    lines = [_HORIZ_WS_RE.sub(" ", ln).strip() for ln in text.replace("\r\n", "\n").splitlines()]
+    joined = "\n".join(lines).strip()
+    joined = _MULTI_NL_RE.sub("\n\n", joined)
+    return _TRAILING_BRACKET_RE.sub("", joined).strip()
+
+
+def _detect_mt_direction(task: str, user_txt: str) -> str:
+    """Resolve canonical direction-aware task name for per-task quantile filtering."""
+    if task != "tail_variant_mt":
+        return task
+    header = user_txt.split("\n", 1)[0].lower()
+    if "al náhuatl" in header or "to nahuatl" in header or "al pipil" in header:
+        return "tail_variant_mt_to_nah"
+    return "tail_variant_mt_from_nah"
+
+
+def _is_non_es_en_header(header: str) -> bool:
+    """Detect French or Latin MT prompts (excluded from living ES/EN polish)."""
+    hl = header.lower()
+    return any(tok in hl for tok in ("francés", "frances", "french", "latín", "latin"))
+
+
+def _has_excess_es_en_stopwords(nah_text: str) -> bool:
+    """Return True if an alleged Nahuatl target has >=30% ES/EN stopwords (>=4 words)."""
+    toks = re.findall(r"[A-Za-zÁÉÍÓÚáéíóúÑñ]+", nah_text.lower())
+    if len(toks) < 4:
+        return False
+    hits = sum(1 for t in toks if t in _ES_EN_STOPWORDS)
+    return (hits / len(toks)) >= 0.30
 
 
 def is_clean_mt_pair(user_txt: str, asst_txt: str, task: str) -> bool:
+    """Validate structural cleanliness, length ratio, and target-language purity."""
     if len(asst_txt) < 2 or len(user_txt) < 6:
         return False
-    # Drop obvious unclosed bracket / HTML / template junk
-    if asst_txt.endswith("[") or "<html" in asst_txt.lower() or "http://" in asst_txt.lower():
+    if asst_txt.endswith("[") or _URL_RE.search(asst_txt) or _URL_RE.search(user_txt):
         return False
-    if task.startswith("mt_") or task in ("tail_variant_mt", "pivot_en_nah"):
-        # Extract source sentence (usually after last newline in prompt)
-        src = user_txt.split("\n")[-1].strip()
+    if _TRUNCATED_STUB_RE.match(asst_txt) or _LEAKED_HEADWORD_RE.match(asst_txt):
+        return False
+
+    is_mt = task.startswith(("mt_", "tail_variant_mt", "pivot_en_nah"))
+    if is_mt:
+        if "\n" not in user_txt:
+            return False
+        _, body = user_txt.split("\n", 1)
+        src = body.strip()
+        if not src:
+            return False
         sw = max(1, len(src.split()))
         tw = max(1, len(asst_txt.split()))
         ratio = tw / sw
         if sw >= 4 and (ratio < 0.22 or ratio > 4.5):
             return False
+        if task.endswith("_to_nah") and (_has_excess_es_en_stopwords(asst_txt) or "¿" in asst_txt):
+            return False
     return True
 
 
-@torch.inference_mode()
+def harmonize_eval_prompt(user_txt: str, task: str, variant: str) -> str:
+    """Rewrite an MT prompt header into exact `eval_chrf.py` concise phrasing (decoupled orth)."""
+    if "\n" not in user_txt:
+        return user_txt
+    header, body = user_txt.split("\n", 1)
+    src = body.strip()
+    if not src or _is_non_es_en_header(header):
+        return user_txt
+
+    hl = header.lower()
+    is_en = "english" in hl or "translate" in hl or "pivot_en" in task
+    if task.endswith("_to_nah"):
+        if is_en:
+            spec = (
+                f" ({_VARIANT_NAMES_EN[variant]} ({variant}))"
+                if variant in _VARIANT_NAMES_EN
+                else ""
+            )
+            return f"Translate from English to Nahuatl{spec}. Output only the translation.\n{src}"
+        spec = (
+            f" (variante: {_VARIANT_NAMES_ES[variant]} ({variant}))"
+            if variant in _VARIANT_NAMES_ES
+            else ""
+        )
+        return f"Traduce del español al náhuatl{spec}. Responde solo con la traducción.\n{src}"
+    if task.endswith("_from_nah"):
+        if is_en:
+            spec = f" ({_VARIANT_NAMES_EN[variant]})" if variant in _VARIANT_NAMES_EN else ""
+            return f"Translate from Nahuatl{spec} to English. Output only the translation.\n{src}"
+        spec = f" ({_VARIANT_NAMES_ES[variant]})" if variant in _VARIANT_NAMES_ES else ""
+        return f"Traduce del náhuatl{spec} al español. Responde solo con la traducción.\n{src}"
+    return user_txt
+
+
 def score_assistant_nll(
     model: Any,
     tokenizer: Any,
     rows: list[dict[str, Any]],
     *,
     batch_size: int = 64,
-    max_length: int = 512,
+    max_length: int = 1024,
 ) -> list[float]:
-    """Compute exact per-example assistant-token NLL using our Stage-1 CPT model."""
-    model.eval()
-    sample = tokenizer.apply_chat_template(
-        rows[0]["messages"], tokenize=False, add_generation_prompt=False, enable_thinking=False
-    )
-    resp_marker = (
-        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        if "<|im_start|>assistant\n<think>\n\n</think>\n\n" in sample
-        else "<|im_start|>assistant\n"
-    )
-    resp_ids = tokenizer.encode(resp_marker, add_special_tokens=False)
-    pad_id = tokenizer.pad_token_id
-    if pad_id is None:
-        pad_id = tokenizer.eos_token_id
+    """Compute exact per-example assistant-token NLL (length-sorted, right-padded, FLA-fast)."""
+    import torch
 
-    # Pre-render and tokenize all rows cleanly
-    rendered = [
-        tokenizer.apply_chat_template(
-            r["messages"], tokenize=False, add_generation_prompt=False, enable_thinking=False
+    if not rows:
+        return []
+
+    model.eval()
+    orig_padding_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "right"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    eos_id = tokenizer.eos_token_id
+
+    # Pre-tokenize exact (prompt_ids, ans_ids) per row so masking never relies on fragile subseq
+    encoded_pairs: list[tuple[int, list[int], int]] = []
+    for idx, r in enumerate(rows):
+        msgs = r["messages"]
+        prompt_txt = tokenizer.apply_chat_template(
+            [msgs[0]], tokenize=False, add_generation_prompt=True, enable_thinking=False
         )
-        for r in rows
-    ]
-    scores = [0.0] * len(rows)
+        p_ids: list[int] = tokenizer.encode(prompt_txt, add_special_tokens=False)
+        a_ids: list[int] = tokenizer.encode(
+            str(msgs[1]["content"]).strip(), add_special_tokens=False
+        )
+        if eos_id is not None:
+            a_ids.append(int(eos_id))
+        full = (p_ids + a_ids)[:max_length]
+        ans_start = min(len(p_ids), len(full))
+        encoded_pairs.append((idx, full, ans_start))
+
+    # Sort by length descending for minimal padding waste (3-4x faster!)
+    encoded_pairs.sort(key=lambda item: len(item[1]), reverse=True)
+    scores = [99.0] * len(rows)
+    pad_id = int(tokenizer.pad_token_id)
     t0 = time.time()
 
-    for start in range(0, len(rendered), batch_size):
-        batch_txt = rendered[start : start + batch_size]
-        enc = tokenizer(
-            batch_txt,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=max_length,
-            add_special_tokens=False,
-        )
-        input_ids = enc["input_ids"].to("cuda", non_blocking=True)
-        attn_mask = enc["attention_mask"].to("cuda", non_blocking=True)
+    with torch.inference_mode():
+        try:
+            for start in range(0, len(encoded_pairs), batch_size):
+                batch = encoded_pairs[start : start + batch_size]
+                max_l = max(len(item[1]) for item in batch)
+                # Pad to multiple of 8 for Tensor Core alignment
+                pad_l = max(8, ((max_l + 7) // 8) * 8)
+                bsz = len(batch)
 
-        # Build per-row assistant-only labels
-        ids_cpu = enc["input_ids"].tolist()
-        mask_cpu = enc["attention_mask"].tolist()
-        lbl_list = []
-        rlen = len(resp_ids)
-        for seq, m in zip(ids_cpu, mask_cpu, strict=True):
-            lbl = [-100] * len(seq)
-            # Find response marker
-            found = -1
-            for j in range(len(seq) - rlen + 1):
-                if seq[j : j + rlen] == resp_ids:
-                    found = j + rlen
-                    break
-            if found >= 0:
-                for j in range(found, len(seq)):
-                    if m[j] == 1:
-                        lbl[j] = seq[j]
-            lbl_list.append(lbl)
+                x = torch.full((bsz, pad_l), pad_id, dtype=torch.long)
+                m = torch.zeros((bsz, pad_l), dtype=torch.long)
+                y = torch.full((bsz, pad_l), -100, dtype=torch.long)
 
-        labels = torch.tensor(lbl_list, dtype=torch.long, device="cuda")
-        out = model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
-        hidden = out[0]
+                for bi, (_, seq, ans_start) in enumerate(batch):
+                    ln = len(seq)
+                    x[bi, :ln] = torch.tensor(seq, dtype=torch.long)
+                    m[bi, :ln] = 1
+                    if ans_start < ln:
+                        y[bi, ans_start:ln] = torch.tensor(seq[ans_start:ln], dtype=torch.long)
 
-        # Vectorized active-token scoring across the whole batch (10x faster than per-row loop!)
-        shift_h = hidden[:, :-1, :]
-        shift_y = labels[:, 1:]
-        valid_mask = shift_y != -100
-        row_idx, col_idx = torch.nonzero(valid_mask, as_tuple=True)
-        if row_idx.numel() > 0:
-            active_h = shift_h[row_idx, col_idx]
-            active_y = shift_y[row_idx, col_idx]
-            # Chunked lm_head projection to keep VRAM tiny even at 248k vocab
-            nll_chunks = []
-            for cs in range(0, active_y.numel(), 2048):
-                ce = min(cs + 2048, active_y.numel())
-                lg = torch.nn.functional.linear(active_h[cs:ce], model.lm_head.weight).float()
-                nll_chunks.append(
-                    torch.nn.functional.cross_entropy(lg, active_y[cs:ce], reduction="none")
-                )
-            tok_nll = torch.cat(nll_chunks, dim=0)
-            bsz = hidden.size(0)
-            row_sum = torch.zeros(bsz, device="cuda", dtype=torch.float32)
-            row_cnt = torch.zeros(bsz, device="cuda", dtype=torch.float32)
-            row_sum.index_add_(0, row_idx, tok_nll)
-            row_cnt.index_add_(0, row_idx, torch.ones_like(tok_nll))
-            row_mean = torch.where(row_cnt > 0, row_sum / row_cnt.clamp(min=1.0), 99.0)
-            for bi, val in enumerate(row_mean.cpu().tolist()):
-                scores[start + bi] = float(val)
-        else:
-            for bi in range(hidden.size(0)):
-                scores[start + bi] = 99.0
+                x_gpu = x.to("cuda", non_blocking=True)
+                m_gpu = m.to("cuda", non_blocking=True)
+                y_gpu = y.to("cuda", non_blocking=True)
 
-        done = min(start + batch_size, len(rendered))
-        if done % (batch_size * 50) == 0 or done == len(rendered):
-            print(
-                f"[superfilter] Scored {done:,}/{len(rendered):,} turns ({time.time() - t0:.1f}s)",
-                flush=True,
-            )
+                out = model.model(input_ids=x_gpu, attention_mask=m_gpu, use_cache=False)
+                hidden = out[0]
+                shift_h = hidden[:, :-1, :]
+                shift_y = y_gpu[:, 1:]
+                valid_mask = shift_y != -100
+                row_idx, col_idx = torch.nonzero(valid_mask, as_tuple=True)
+
+                if row_idx.numel() > 0:
+                    active_h = shift_h[row_idx, col_idx]
+                    active_y = shift_y[row_idx, col_idx]
+                    nll_chunks: list[torch.Tensor] = []
+                    for cs in range(0, active_y.numel(), 2048):
+                        ce = min(cs + 2048, active_y.numel())
+                        lg = torch.nn.functional.linear(
+                            active_h[cs:ce], model.lm_head.weight
+                        ).float()
+                        nll_chunks.append(
+                            torch.nn.functional.cross_entropy(lg, active_y[cs:ce], reduction="none")
+                        )
+                    tok_nll = torch.cat(nll_chunks, dim=0)
+                    row_sum = torch.zeros(bsz, device="cuda", dtype=torch.float32)
+                    row_cnt = torch.zeros(bsz, device="cuda", dtype=torch.float32)
+                    row_sum.index_add_(0, row_idx, tok_nll)
+                    row_cnt.index_add_(0, row_idx, torch.ones_like(tok_nll))
+                    row_mean = torch.where(row_cnt > 0, row_sum / row_cnt.clamp(min=1.0), 99.0)
+                    for bi, val in enumerate(row_mean.cpu().tolist()):
+                        orig_idx = batch[bi][0]
+                        scores[orig_idx] = float(val)
+
+                done = min(start + batch_size, len(encoded_pairs))
+                if done % (batch_size * 50) == 0 or done == len(encoded_pairs):
+                    print(
+                        f"[superfilter] Scored {done:,}/{len(encoded_pairs):,} turns "
+                        f"({time.time() - t0:.1f}s)",
+                        flush=True,
+                    )
+        finally:
+            tokenizer.padding_side = orig_padding_side
 
     return scores
 
 
 def main() -> None:
+    import torch
+    from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+
     parser = argparse.ArgumentParser(description="Frontier SFT Curation + CPT Superfiltering")
     parser.add_argument("--cpt-model", type=str, required=True)
     parser.add_argument("--sft-parquet", type=Path, required=True)
@@ -173,8 +352,11 @@ def main() -> None:
     parser.add_argument("--output-curated", type=Path, required=True)
     parser.add_argument("--output-polish", type=Path, required=True)
     parser.add_argument("--drop-worst-frac", type=float, default=0.06)
-    parser.add_argument("--max-nci-frac", type=float, default=0.10)
+    parser.add_argument("--max-nci-mt-frac", type=float, default=0.06)
+    parser.add_argument("--harmonize-prompt-frac", type=float, default=0.35)
+    parser.add_argument("--inali-dualview-frac", type=float, default=0.25)
     parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--max-length", type=int, default=1024)
     parser.add_argument("--skip-scoring", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=3407)
     args = parser.parse_args()
@@ -188,8 +370,8 @@ def main() -> None:
     dropped_dirty = 0
 
     for r in df.iter_rows(named=True):
-        task = str(r.get("task", "mt"))
-        if task == "mono_continuation":
+        raw_task = str(r.get("task", "mt"))
+        if raw_task == "mono_continuation":
             dropped_mono += 1
             continue
         msgs = r["messages"]
@@ -197,6 +379,7 @@ def main() -> None:
             continue
         u = clean_turn_text(str(msgs[0]["content"]))
         a = clean_turn_text(str(msgs[1]["content"]))
+        task = _detect_mt_direction(raw_task, u)
         if not is_clean_mt_pair(u, a, task):
             dropped_dirty += 1
             continue
@@ -221,7 +404,17 @@ def main() -> None:
                 continue
             u = clean_turn_text(str(msgs[0]["content"]))
             a = clean_turn_text(str(msgs[1]["content"]))
-            if not is_clean_mt_pair(u, a, "pivot_en_nah"):
+            raw_task = str(r.get("task") or "")
+            if raw_task in ("mt_pivot_en_to_nah", "mt_pivot_en_from_nah"):
+                task = raw_task
+            else:
+                header = u.split("\n", 1)[0].lower()
+                task = (
+                    "mt_pivot_en_to_nah"
+                    if "to nahuatl" in header or "al náhuatl" in header
+                    else "mt_pivot_en_from_nah"
+                )
+            if not is_clean_mt_pair(u, a, task):
                 dropped_dirty += 1
                 continue
             rows.append(
@@ -230,7 +423,7 @@ def main() -> None:
                         {"role": "user", "content": u},
                         {"role": "assistant", "content": a},
                     ],
-                    "task": "pivot_en_nah",
+                    "task": task,
                     "variant": str(r.get("variant", "nah")),
                     "words": len(a.split()),
                 }
@@ -243,15 +436,24 @@ def main() -> None:
         flush=True,
     )
 
-    # Cap Classical `nci` to <= max_nci_frac BEFORE scoring to save compute
-    nci_rows = [r for r in rows if r["variant"] == "nci"]
-    non_nci = [r for r in rows if r["variant"] != "nci"]
-    max_nci = int(len(non_nci) * (args.max_nci_frac / max(1e-6, 1.0 - args.max_nci_frac)))
-    rng.shuffle(nci_rows)
-    if len(nci_rows) > max_nci:
-        print(f"[superfilter] Capping Classical nci: {len(nci_rows):,} -> {max_nci:,}", flush=True)
-        nci_rows = nci_rows[:max_nci]
-    pool = non_nci + nci_rows
+    # Cap Classical `nci` ONLY on MT tasks (<= max_nci_mt_frac of MT) without gutting lexical_qa
+    mt_nci = [r for r in rows if r["variant"] == "nci" and r["task"].startswith(("mt_", "tail_"))]
+    mt_non_nci = [
+        r for r in rows if r["variant"] != "nci" and r["task"].startswith(("mt_", "tail_"))
+    ]
+    non_mt = [r for r in rows if not r["task"].startswith(("mt_", "tail_"))]
+    max_nci_mt = int(
+        len(mt_non_nci) * (args.max_nci_mt_frac / max(1e-6, 1.0 - args.max_nci_mt_frac))
+    )
+    rng.shuffle(mt_nci)
+    if len(mt_nci) > max_nci_mt:
+        print(
+            f"[superfilter] Capping Classical nci MT rows: {len(mt_nci):,} -> {max_nci_mt:,} "
+            f"(keeping all {len(non_mt):,} lexical/orth rows intact)",
+            flush=True,
+        )
+        mt_nci = mt_nci[:max_nci_mt]
+    pool = non_mt + mt_non_nci + mt_nci
     rng.shuffle(pool)
 
     # Score with Stage-1 CPT model to strip highest-perplexity misaligned/corrupted rows
@@ -259,13 +461,26 @@ def main() -> None:
         print(f"[superfilter] Loading CPT scorer {args.cpt_model}...", flush=True)
         tok = AutoTokenizer.from_pretrained(args.cpt_model)
         model = Qwen3_5ForConditionalGeneration.from_pretrained(
-            args.cpt_model, dtype=torch.bfloat16, attn_implementation="sdpa", device_map="cuda"
+            args.cpt_model,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            use_kernels=False,
+            device_map="cuda",
         )
-        nlls = score_assistant_nll(model, tok, pool, batch_size=args.batch_size)
+        patch_qwen35_frontier_kernels(
+            model,
+            precision="bf16",
+            use_compile=False,
+            use_fla_conv=True,
+            use_fla_norm=True,
+            use_liger_ce=False,
+        )
+        nlls = score_assistant_nll(
+            model, tok, pool, batch_size=args.batch_size, max_length=args.max_length
+        )
         for r, s in zip(pool, nlls, strict=True):
             r["cpt_nll"] = round(float(s), 4)
 
-        # Drop top drop_worst_frac highest-NLL outliers WITHIN each task bucket
         by_task: dict[str, list[dict[str, Any]]] = {}
         for r in pool:
             by_task.setdefault(r["task"], []).append(r)
@@ -291,36 +506,110 @@ def main() -> None:
             r["cpt_nll"] = 0.0
         curated = pool
 
-    # Gently boost sparse living variants (azz, nlv, nhw, ngu, ppl, etc.) in curated SFT
-    boosted: list[dict[str, Any]] = list(curated)
+    # Harmonize ~35% of MT prompt headers to match exact eval_chrf.py concise phrasing
+    n_harm = 0
+    for r in curated:
+        if (
+            r["task"]
+            in (
+                "mt_gold_to_nah",
+                "mt_gold_from_nah",
+                "mt_pivot_en_to_nah",
+                "mt_pivot_en_from_nah",
+            )
+            and rng.random() < args.harmonize_prompt_frac
+        ):
+            orig_u = str(r["messages"][0]["content"])
+            new_u = harmonize_eval_prompt(orig_u, r["task"], r["variant"])
+            if new_u != orig_u:
+                r["messages"] = [
+                    {"role": "user", "content": new_u},
+                    r["messages"][1],
+                ]
+                n_harm += 1
+
+    # Add ~25% NAH-only deterministic INALI dual-view on gold living-variant `to_nah` turns
+    # (zero synthetic Nahuatl; closes raw vs INALI orthography gap without raw duplicate clones!)
+    curated_out: list[dict[str, Any]] = list(curated)
+    n_inali_dv = 0
+    for r in curated:
+        if (
+            r["variant"] != "nci"
+            and r["task"] in ("mt_gold_to_nah", "mt_pivot_en_to_nah")
+            and rng.random() < args.inali_dualview_frac
+        ):
+            orig_u = str(r["messages"][0]["content"])
+            orig_a = str(r["messages"][1]["content"])
+            if _is_non_es_en_header(orig_u.split("\n", 1)[0]):
+                continue
+            inali_a = to_inali(orig_a)
+            if inali_a != orig_a:
+                harm_u = harmonize_eval_prompt(orig_u, r["task"], r["variant"])
+                curated_out.append(
+                    {
+                        "messages": [
+                            {"role": "user", "content": harm_u},
+                            {"role": "assistant", "content": inali_a},
+                        ],
+                        "task": f"{r['task']}_inali_dv",
+                        "variant": r["variant"],
+                        "words": len(inali_a.split()),
+                        "cpt_nll": r["cpt_nll"],
+                    }
+                )
+                n_inali_dv += 1
+
+    # Gently upsample sparse living variants (only 1x extra, excluding rows already dual-viewed)
     n_boost = 0
     for r in curated:
         if r["variant"] in _LIVING_BOOST_VARIANTS and r["task"] in (
             "mt_gold_to_nah",
             "mt_gold_from_nah",
-            "pivot_en_nah",
+            "mt_pivot_en_to_nah",
+            "mt_pivot_en_from_nah",
         ):
-            boosted.append(r)
+            if _is_non_es_en_header(str(r["messages"][0]["content"]).split("\n", 1)[0]):
+                continue
+            harm_u = harmonize_eval_prompt(
+                str(r["messages"][0]["content"]), r["task"], r["variant"]
+            )
+            curated_out.append(
+                {
+                    **r,
+                    "messages": [{"role": "user", "content": harm_u}, r["messages"][1]],
+                }
+            )
             n_boost += 1
-    rng.shuffle(boosted)
+    rng.shuffle(curated_out)
 
-    # Build Phase-2B Ultra-Clean Living-Variant MT Polish set (zero silver, zero nci dominance)
-    polish = [
-        r
-        for r in curated
-        if r["variant"] != "nci"
-        and r["task"] in ("mt_gold_to_nah", "mt_gold_from_nah", "pivot_en_nah", "tail_variant_mt")
-    ]
+    # Phase-2B Ultra-Clean Living-Variant Secular MT Polish (ZERO religious tail_variant_mt,
+    # ZERO FR/LA, ZERO nci dominance, ZERO silver!)
+    polish: list[dict[str, Any]] = []
+    for r in curated_out:
+        if r["variant"] == "nci":
+            continue
+        if r["task"] not in (
+            "mt_gold_to_nah",
+            "mt_gold_from_nah",
+            "mt_pivot_en_to_nah",
+            "mt_pivot_en_from_nah",
+            "mt_gold_to_nah_inali_dv",
+            "mt_pivot_en_to_nah_inali_dv",
+        ):
+            continue
+        if _is_non_es_en_header(str(r["messages"][0]["content"]).split("\n", 1)[0]):
+            continue
+        polish.append(r)
     rng.shuffle(polish)
 
     args.output_curated.parent.mkdir(parents=True, exist_ok=True)
     args.output_polish.parent.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame(boosted).write_parquet(str(args.output_curated))
+    pl.DataFrame(curated_out).write_parquet(str(args.output_curated))
     pl.DataFrame(polish).write_parquet(str(args.output_polish))
     print(
-        f"[superfilter] DONE in {time.time() - t0:.1f}s | curated={len(boosted):,} "
-        f"(+{n_boost:,} living boosts) -> {args.output_curated} | "
-        f"polish={len(polish):,} -> {args.output_polish}",
+        f"[superfilter] DONE in {time.time() - t0:.1f}s | curated={len(curated_out):,} "
+        f"(harmonized={n_harm:,}, inali_dv=+{n_inali_dv:,}, living_boost=+{n_boost:,}) "
+        f"-> {args.output_curated} | polish={len(polish):,} -> {args.output_polish}",
         flush=True,
     )
 

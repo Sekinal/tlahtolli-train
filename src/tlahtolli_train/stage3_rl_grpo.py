@@ -9,30 +9,16 @@ Optimizes directly for translation quality using 4 deterministic, zero-hallucina
 
 from __future__ import annotations
 
-import unsloth  # noqa: F401
 import argparse
 import inspect
+import itertools
 import json
-import re
 import time
-import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import sacrebleu
-import torch
-import torch._dynamo
-from datasets import load_dataset
-from trl import GRPOConfig, GRPOTrainer
-from unsloth import FastLanguageModel
-
-torch._dynamo.config.suppress_errors = True
-
-_SALTILLO_GLYPHS_RE = re.compile(r"[Ꞌꞌʼʔ]")
-_MACRON_TRANS = str.maketrans("āēīōĀĒĪŌ", "aeioAEIO")
-_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿĀāĒēĪīŌōꞋꞌʼʔ']+")
-_WS_RE = re.compile(r"\s+")
+from tlahtolli_train.orthography import to_inali_norm
 
 # High-frequency Spanish function words that should NOT dominate a Nahuatl translation
 _ES_FUNC_WORDS = frozenset(
@@ -65,28 +51,6 @@ _ES_FUNC_WORDS = frozenset(
 )
 
 
-def to_inali_norm(text: str) -> str:
-    text = unicodedata.normalize("NFC", text).translate(_MACRON_TRANS)
-
-    def _conv(m: re.Match[str]) -> str:
-        w = m.group(0).lower()
-        w = _SALTILLO_GLYPHS_RE.sub("h", w)
-        w = re.sub(r"(?<=[aeio])'(?=[a-z]|$)", "h", w)
-        w = re.sub(r"(?<=[aeio])j(?=[bcdfghklmnpqrstvwxyz]|$)", "h", w)
-        w = w.replace("ch", "\x01")
-        w = re.sub(r"cu(?=[aeio])", "kw", w)
-        w = re.sub(r"hu(?=[aeio])", "w", w)
-        w = re.sub(r"uh(?=[bcdfghklmnpqrstvwxyz\x01]|$)", "w", w)
-        w = re.sub(r"uc(?=[bcdfghklmnpqrstvwxyz\x01]|$)", "kw", w)
-        w = re.sub(r"qu(?=[ei])", "k", w)
-        w = re.sub(r"c(?=[ei])", "s", w)
-        w = w.replace("c", "k")
-        w = w.replace("tz", "ts").replace("z", "s")
-        return w.replace("\x01", "ch")
-
-    return _WS_RE.sub(" ", _WORD_RE.sub(_conv, text)).strip()
-
-
 def _extract_text(completion: Any) -> str:
     if isinstance(completion, list) and completion:
         txt = str(completion[0].get("content", ""))
@@ -102,6 +66,9 @@ def chrf_reward_fn(
     reference: list[str],
     **kwargs: Any,
 ) -> list[float]:
+    import sacrebleu
+
+    _ = kwargs
     scores: list[float] = []
     for comp, ref in zip(completions, reference, strict=True):
         pred = _extract_text(comp)
@@ -120,6 +87,9 @@ def inali_chrf_reward_fn(
     tgt_lang: list[str],
     **kwargs: Any,
 ) -> list[float]:
+    import sacrebleu
+
+    _ = kwargs
     scores: list[float] = []
     for comp, ref, tl in zip(completions, reference, tgt_lang, strict=True):
         pred = _extract_text(comp)
@@ -138,6 +108,7 @@ def inali_chrf_reward_fn(
 
 
 def anti_repetition_reward_fn(completions: list[Any], **kwargs: Any) -> list[float]:
+    _ = kwargs
     scores: list[float] = []
     for comp in completions:
         pred = _extract_text(comp)
@@ -145,11 +116,10 @@ def anti_repetition_reward_fn(completions: list[Any], **kwargs: Any) -> list[flo
         if len(toks) < 3:
             scores.append(0.0 if not toks else 0.5)
             continue
-        # Check max consecutive identical token run & trigram repetition ratio
         max_run = 1
         cur_run = 1
-        for i in range(1, len(toks)):
-            if toks[i] == toks[i - 1]:
+        for prev, curr in itertools.pairwise(toks):
+            if curr == prev:
                 cur_run += 1
                 max_run = max(max_run, cur_run)
             else:
@@ -157,7 +127,7 @@ def anti_repetition_reward_fn(completions: list[Any], **kwargs: Any) -> list[flo
         if max_run >= 3:
             scores.append(-1.0)
             continue
-        bigrams = list(zip(toks, toks[1:]))
+        bigrams = list(itertools.pairwise(toks))
         uniq_bi = len(set(bigrams)) / max(1, len(bigrams))
         most_common = Counter(toks).most_common(1)[0][1]
         if most_common >= max(4, int(len(toks) * 0.45)):
@@ -173,6 +143,7 @@ def format_and_purity_reward_fn(
     tgt_lang: list[str],
     **kwargs: Any,
 ) -> list[float]:
+    _ = kwargs
     scores: list[float] = []
     for comp, ref, tl in zip(completions, reference, tgt_lang, strict=True):
         raw = str(comp[0].get("content", "")) if isinstance(comp, list) and comp else str(comp)
@@ -212,7 +183,18 @@ def format_and_purity_reward_fn(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 3: Verifiable-Reward GRPO/GSPO RL for Nahuatl MT.")
+    import unsloth  # noqa: F401, I001  # pyright: ignore[reportUnusedImport]
+    import torch
+    import torch._dynamo
+    from datasets import load_dataset
+    from trl import GRPOConfig, GRPOTrainer
+    from unsloth import FastLanguageModel
+
+    torch._dynamo.config.suppress_errors = True
+
+    parser = argparse.ArgumentParser(
+        description="Stage 3: Verifiable-Reward GRPO/GSPO RL for Nahuatl MT."
+    )
     parser.add_argument("--sft-model", type=str, required=True)
     parser.add_argument("--rl-parquet", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -225,7 +207,7 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--max-steps", type=int, default=400)
     parser.add_argument("--max-completion-length", type=int, default=128)
-    parser.add_argument("--use-gspo", action="store_true", default=True)
+    parser.add_argument("--use-gspo", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--skip-merge", action="store_true", default=False)
     args = parser.parse_args()
 
@@ -273,7 +255,9 @@ def main() -> None:
         text_tok.pad_token_id = text_tok.eos_token_id
 
     ds = load_dataset("parquet", data_files=str(args.rl_parquet), split="train")
-    print(f"[stage3-rl] Loaded {len(ds):,} verifiable RL prompts from {args.rl_parquet}", flush=True)
+    print(
+        f"[stage3-rl] Loaded {len(ds):,} verifiable RL prompts from {args.rl_parquet}", flush=True
+    )
 
     # Pre-render exact Qwen3.5 non-thinking prompt string so generation matches eval 100%
     def _render(ex: dict[str, Any]) -> dict[str, Any]:
@@ -361,7 +345,9 @@ def main() -> None:
     )
 
     if not args.skip_merge:
-        print(f"[stage3-rl] Merging Stage-3 RL adapter into bf16 at {args.merged_dir}...", flush=True)
+        print(
+            f"[stage3-rl] Merging Stage-3 RL adapter into bf16 at {args.merged_dir}...", flush=True
+        )
         args.merged_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained_merged(str(args.merged_dir), tokenizer, save_method="merged_16bit")
         print(f"[stage3-rl] Final RL merged model saved to {args.merged_dir}", flush=True)

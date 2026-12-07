@@ -682,13 +682,10 @@ def main() -> None:
         fp32_master_weights=args.fp32_master_weights,
     )
     active_params = float(
-        opt_counts["muon_params"]
-        + opt_counts["adam_body_params"]
-        + opt_counts["adam_embed_params"]
+        opt_counts["muon_params"] + opt_counts["adam_body_params"] + opt_counts["adam_embed_params"]
     )
     print(
-        f"[frontier_cpt] Optimizers: {json.dumps(opt_counts)} "
-        f"(active={active_params / 1e9:.2f}B)",
+        f"[frontier_cpt] Optimizers: {json.dumps(opt_counts)} (active={active_params / 1e9:.2f}B)",
         flush=True,
     )
 

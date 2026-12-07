@@ -16,18 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
-import sacrebleu
-import torch
-from datasets import Dataset
-from transformers import (
-    AutoModelForSeq2SeqLM,
-    AutoTokenizer,
-    DataCollatorForSeq2Seq,
-    Seq2SeqTrainer,
-    Seq2SeqTrainingArguments,
-)
 
-from tlahtolli_train.eval_chrf import to_inali_norm
+from tlahtolli_train.orthography import to_inali_norm
 
 
 def format_byt5_prefix(src_lang: str, tgt_lang: str, variant: str) -> str:
@@ -51,8 +41,10 @@ def build_byt5_pairs_from_sft(
     def _consume(parquet_path: Path) -> None:
         df = pl.read_parquet(parquet_path)
         for r in df.iter_rows(named=True):
-            task = str(r.get("task") or "")
-            if not task.startswith(("mt_", "tail_variant_mt", "orthography_conv")):
+            task = str(r.get("task") or r.get("bucket") or "")
+            if not task.startswith(
+                ("mt_", "tail_variant_mt", "orthography_conv", "secular_mt", "lexical_orth")
+            ):
                 continue
             msgs = r["messages"]
             if not msgs or len(msgs) < 2:
@@ -96,15 +88,14 @@ def eval_byt5_benchmarks(
     batch_size: int = 64,
     max_new_tokens: int = 256,
 ) -> dict[str, Any]:
+    import sacrebleu
+    import torch
+
     model.eval()
     benchmarks: dict[str, list[dict[str, str]]] = json.loads(
         benchmarks_path.read_text(encoding="utf-8")
     )
-    keys = [
-        k
-        for k in sorted(benchmarks)
-        if (split == "all" or f"_{split}_" in k)
-    ]
+    keys = [k for k in sorted(benchmarks) if (split == "all" or f"_{split}_" in k)]
 
     results: dict[str, Any] = {}
     t0 = time.time()
@@ -113,8 +104,7 @@ def eval_byt5_benchmarks(
         if not rows:
             continue
         inputs = [
-            format_byt5_prefix(r["src_lang"], r["tgt_lang"], r.get("variant", "unknown"))
-            + r["src"]
+            format_byt5_prefix(r["src_lang"], r["tgt_lang"], r.get("variant", "unknown")) + r["src"]
             for r in rows
         ]
         refs = [r["tgt"] for r in rows]
@@ -134,9 +124,7 @@ def eval_byt5_benchmarks(
                     num_beams=4,
                     early_stopping=True,
                 )
-            preds.extend(
-                s.strip() for s in tokenizer.batch_decode(out, skip_special_tokens=True)
-            )
+            preds.extend(s.strip() for s in tokenizer.batch_decode(out, skip_special_tokens=True))
 
         chrf = sacrebleu.corpus_chrf(preds, [refs], word_order=2).score
         bleu = sacrebleu.corpus_bleu(preds, [refs]).score
@@ -170,8 +158,12 @@ def eval_byt5_benchmarks(
     from_nah = [k for k in results if k.endswith(("_to_es", "_to_en"))]
     summary = {
         "elapsed_sec": round(time.time() - t0, 1),
-        "mean_chrfpp_all": round(sum(results[k]["chrfpp"] for k in results) / max(1, len(results)), 2),
-        "mean_chrfpp_to_nah": round(sum(results[k]["chrfpp"] for k in to_nah) / max(1, len(to_nah)), 2),
+        "mean_chrfpp_all": round(
+            sum(results[k]["chrfpp"] for k in results) / max(1, len(results)), 2
+        ),
+        "mean_chrfpp_to_nah": round(
+            sum(results[k]["chrfpp"] for k in to_nah) / max(1, len(to_nah)), 2
+        ),
         "mean_chrfpp_to_nah_inali": round(
             sum(results[k]["chrfpp_inali"] for k in to_nah) / max(1, len(to_nah)), 2
         ),
@@ -183,7 +175,8 @@ def eval_byt5_benchmarks(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
-        f"[byt5] EVAL ({split}) DONE in {summary['elapsed_sec']}s | ALL={summary['mean_chrfpp_all']} | "
+        f"[byt5] EVAL ({split}) DONE in {summary['elapsed_sec']}s | "
+        f"ALL={summary['mean_chrfpp_all']} | "
         f"->NAH={summary['mean_chrfpp_to_nah']} (INALI={summary['mean_chrfpp_to_nah_inali']}) | "
         f"NAH->={summary['mean_chrfpp_from_nah']}",
         flush=True,
@@ -192,7 +185,19 @@ def eval_byt5_benchmarks(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train and evaluate ByT5 byte-level Nahuatl MT model.")
+    import torch
+    from datasets import Dataset
+    from transformers import (
+        AutoModelForSeq2SeqLM,
+        AutoTokenizer,
+        DataCollatorForSeq2Seq,
+        Seq2SeqTrainer,
+        Seq2SeqTrainingArguments,
+    )
+
+    parser = argparse.ArgumentParser(
+        description="Train and evaluate ByT5 byte-level Nahuatl MT model."
+    )
     parser.add_argument("--base-model", type=str, default="google/byt5-large")
     parser.add_argument("--sft-parquet", type=Path, required=True)
     parser.add_argument("--pivot-parquet", type=Path, default=None)
@@ -234,8 +239,12 @@ def main() -> None:
         model_inputs["labels"] = labels["input_ids"]
         return model_inputs
 
-    train_tok = train_ds.map(_tok, batched=True, num_proc=8, remove_columns=["input_text", "target_text"])
-    val_tok = val_ds.map(_tok, batched=True, num_proc=4, remove_columns=["input_text", "target_text"])
+    train_tok = train_ds.map(
+        _tok, batched=True, num_proc=8, remove_columns=["input_text", "target_text"]
+    )
+    val_tok = val_ds.map(
+        _tok, batched=True, num_proc=4, remove_columns=["input_text", "target_text"]
+    )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     training_args = Seq2SeqTrainingArguments(
@@ -276,7 +285,7 @@ def main() -> None:
 
     print(f"[byt5] Starting {args.base_model} training ({args.epochs} epochs)...", flush=True)
     stats = trainer.train()
-    print(f"[byt5] Training complete in {(time.time() - t0)/60:.1f}m: {stats}", flush=True)
+    print(f"[byt5] Training complete in {(time.time() - t0) / 60:.1f}m: {stats}", flush=True)
 
     model.save_pretrained(str(args.output_dir))
     tokenizer.save_pretrained(str(args.output_dir))

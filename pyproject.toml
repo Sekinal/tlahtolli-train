@@ -4,12 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tlahtolli-train"
-version = "0.1.0"
-description = "Two-stage CPT, Secular Annealing SFT, GRPO RL, and zero-leakage chrF++ evaluation pipeline for Nahuatl LLMs (Qwen3.5-4B & Qwen4-35B-A3B)."
+version = "0.2.0"
+description = "Frontier Blackwell CPT, 2-Phase WSD Mid-Training, Superfiltered SFT v3, Model Souping, and Zero-Leakage chrF++ Evaluation for Nahuatl & Pipil LLMs."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "ftfy>=6.3.1",
+    "numpy>=2.0.0",
     "polars>=1.19.0",
 ]
 
@@ -19,10 +20,14 @@ gpu = [
     "bitsandbytes",
     "datasets",
     "einops",
+    "flash-linear-attention",
     "hf-xet",
+    "liger-kernel",
     "peft",
     "sacrebleu",
     "sentencepiece",
+    "torch",
+    "torchao",
     "transformers",
     "trl",
 ]
@@ -43,11 +48,65 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "W", "F", "I", "B", "C4", "UP", "SIM", "RUF", "PT", "PTH", "PERF"]
-ignore = ["RUF001", "RUF002", "RUF003"]
+select = [
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # pyflakes
+    "I",      # isort
+    "B",      # flake8-bugbear
+    "C4",     # flake8-comprehensions
+    "UP",     # pyupgrade
+    "SIM",    # flake8-simplify
+    "RUF",    # ruff-specific rules
+    "PT",     # flake8-pytest-style
+    "PTH",    # flake8-use-pathlib
+    "PERF",   # perflint
+    "PIE",    # flake8-pie
+    "RET",    # flake8-return
+    "ARG",    # flake8-unused-arguments
+    "A",      # flake8-builtins
+    "ISC",    # flake8-implicit-str-concat
+    "FLY",    # flynt
+    "TC",     # flake8-type-checking
+    "PLC",    # pylint convention
+    "PLE",    # pylint error
+    "PLW",    # pylint warning
+]
+ignore = [
+    "RUF001", # Nahuatl/Spanish Unicode glyphs in strings
+    "RUF002", # Nahuatl/Spanish Unicode glyphs in docstrings
+    "RUF003", # Nahuatl/Spanish Unicode glyphs in comments
+    "PLC0415", # Intentional lazy imports for GPU-only packages (torch, transformers, etc.)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/tlahtolli_train/live_dashboard.py" = ["E501"]
+"tests/*.py" = ["ARG001", "ARG002", "PLR2004"]
 
 [tool.basedpyright]
 pythonVersion = "3.12"
-typeCheckingMode = "standard"
+typeCheckingMode = "strict"
+failOnWarnings = true
 include = ["src", "tests"]
-reportMissingImports = "warning"
+# GPU-only runtime libraries are not installed in local macOS CPU dev environments.
+reportMissingImports = "none"
+reportMissingTypeStubs = "none"
+# Dynamic HF/PyTorch/Polars third-party APIs return partially untyped objects.
+reportUnknownMemberType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownVariableType = "none"
+reportUnknownParameterType = "none"
+reportUnknownLambdaType = "none"
+reportAny = "none"
+reportExplicitAny = "none"
+reportUnusedCallResult = "none"
+reportPrivateUsage = "none"
+reportUnnecessaryIsInstance = "none"
+reportUnnecessaryComparison = "none"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "torch: tests requiring PyTorch (run on GPU pod or torch-enabled env)",
+]
+addopts = "-q"

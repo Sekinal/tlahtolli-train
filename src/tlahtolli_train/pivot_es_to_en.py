@@ -42,7 +42,10 @@ def main() -> None:
     if args.max_rows > 0:
         df = df.head(args.max_rows)
     rows = df.to_dicts()
-    print(f"[pivot] Loaded {len(rows):,} clean human-NAH es<->nah pairs from {args.input_parquet}", flush=True)
+    print(
+        f"[pivot] Loaded {len(rows):,} clean human-NAH es<->nah pairs from {args.input_parquet}",
+        flush=True,
+    )
 
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=args.model,
@@ -92,7 +95,10 @@ def main() -> None:
         en_texts.extend(clean_en(d) for d in dec)
         if (i // args.batch_size) % 25 == 0:
             done = min(len(prompts), i + args.batch_size)
-            print(f"[pivot] {done:,}/{len(prompts):,} translated ({time.time() - t0:.1f}s)", flush=True)
+            print(
+                f"[pivot] {done:,}/{len(prompts):,} translated ({time.time() - t0:.1f}s)",
+                flush=True,
+            )
 
     rng = random.Random(3407)
     sft_rows: list[dict[str, Any]] = []
@@ -126,16 +132,24 @@ def main() -> None:
                 user = rng.choice(
                     [
                         f"Translate from English to Nahuatl{spec}:\n{en}",
-                        f"Translate the following English text into Nahuatl{spec}. Output only the translation.\n{en}",
+                        (
+                            f"Translate the following English text into Nahuatl{spec}. "
+                            f"Output only the translation.\n{en}"
+                        ),
                     ]
                 )
                 assistant = nah
             else:
-                src_spec = f" ({VARIANT_NAMES_EN[v]})" if (use_tags and v in VARIANT_NAMES_EN) else ""
+                src_spec = (
+                    f" ({VARIANT_NAMES_EN[v]})" if (use_tags and v in VARIANT_NAMES_EN) else ""
+                )
                 user = rng.choice(
                     [
                         f"Translate from Nahuatl{src_spec} to English:\n{nah}",
-                        f"Translate the following Nahuatl{src_spec} text into English. Output only the translation.\n{nah}",
+                        (
+                            f"Translate the following Nahuatl{src_spec} text into English. "
+                            f"Output only the translation.\n{nah}"
+                        ),
                     ]
                 )
                 assistant = en

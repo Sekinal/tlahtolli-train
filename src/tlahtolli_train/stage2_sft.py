@@ -2,12 +2,13 @@
 
 Loads the merged Stage-1 CPT bf16 checkpoint, attaches a fresh bf16 rsLoRA (r=32, alpha=64) across
 all 12 text linear projections (full_attn + linear_attn Gated DeltaNet + MLP), mixes in ~20% clean
-Spanish/English general chat replay, and trains strictly on assistant response tokens using Qwen3.5's
+Spanish/English general chat replay, and trains strictly on assistant response tokens with Qwen3.5's
 native non-thinking template (`<|im_start|>assistant\n<think>\n\n</think>\n\n`).
 """
 
 from __future__ import annotations
 
+import unsloth  # noqa: F401  # isort: skip  # pyright: ignore[reportUnusedImport]
 import argparse
 import json
 import random
@@ -15,7 +16,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import unsloth  # noqa: F401
 import torch
 import torch._dynamo
 from datasets import Dataset, load_dataset
@@ -32,7 +32,10 @@ def load_chat_replay(target_examples: int, seed: int = 3407) -> list[dict[str, A
     en_target = target_examples - es_target
     out: list[dict[str, Any]] = []
 
-    print(f"[replay] Loading general chat replay: ~{es_target:,} ES + ~{en_target:,} EN...", flush=True)
+    print(
+        f"[replay] Loading general chat replay: ~{es_target:,} ES + ~{en_target:,} EN...",
+        flush=True,
+    )
     # 1. Spanish chat replay from OpenAssistant oasst2 (public, clean, multi-turn)
     try:
         ds_es = load_dataset("OpenAssistant/oasst2", split="train")
@@ -49,12 +52,20 @@ def load_chat_replay(target_examples: int, seed: int = 3407) -> list[dict[str, A
                     a = str(row.get("text") or "").strip()
                     if 10 <= len(u) <= 1500 and 15 <= len(a) <= 2500:
                         es_pairs.append(
-                            {"messages": [{"role": "user", "content": u}, {"role": "assistant", "content": a}]}
+                            {
+                                "messages": [
+                                    {"role": "user", "content": u},
+                                    {"role": "assistant", "content": a},
+                                ]
+                            }
                         )
         rng = random.Random(seed)
         rng.shuffle(es_pairs)
         out.extend(es_pairs[:es_target])
-        print(f"[replay] Loaded {min(len(es_pairs), es_target):,} ES chat pairs from oasst2", flush=True)
+        print(
+            f"[replay] Loaded {min(len(es_pairs), es_target):,} ES chat pairs from oasst2",
+            flush=True,
+        )
     except Exception as exc:
         print(f"[replay] WARNING: oasst2 ES load failed ({exc})", flush=True)
 
@@ -70,7 +81,12 @@ def load_chat_replay(target_examples: int, seed: int = 3407) -> list[dict[str, A
                     a = str(row.get("targets") or "").strip()
                     if 10 <= len(u) <= 1500 and 10 <= len(a) <= 2500:
                         out.append(
-                            {"messages": [{"role": "user", "content": u}, {"role": "assistant", "content": a}]}
+                            {
+                                "messages": [
+                                    {"role": "user", "content": u},
+                                    {"role": "assistant", "content": a},
+                                ]
+                            }
                         )
                         added += 1
                         if added >= need:
@@ -86,12 +102,21 @@ def load_chat_replay(target_examples: int, seed: int = 3407) -> list[dict[str, A
         ds_en = ds_en.shuffle(seed=seed + 2, buffer_size=2000)
         for row in ds_en:
             msgs = row.get("messages") or []
-            if len(msgs) >= 2 and msgs[0].get("role") == "user" and msgs[1].get("role") == "assistant":
+            if (
+                len(msgs) >= 2
+                and msgs[0].get("role") == "user"
+                and msgs[1].get("role") == "assistant"
+            ):
                 u = str(msgs[0].get("content") or "").strip()
                 a = str(msgs[1].get("content") or "").strip()
                 if 10 <= len(u) <= 1500 and 15 <= len(a) <= 2500:
                     out.append(
-                        {"messages": [{"role": "user", "content": u}, {"role": "assistant", "content": a}]}
+                        {
+                            "messages": [
+                                {"role": "user", "content": u},
+                                {"role": "assistant", "content": a},
+                            ]
+                        }
                     )
                     en_added += 1
                     if en_added >= en_target:
@@ -119,13 +144,23 @@ def format_chat_texts(rows: list[dict[str, Any]], tokenizer: Any) -> list[dict[s
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 2: Qwen3.5-4B bf16 LoRA Secular SFT")
-    parser.add_argument("--stage1-model", type=str, default="/content/checkpoints/stage1_cpt_merged")
-    parser.add_argument("--train-parquet", type=Path, default=Path("/content/data/stage2_sft.parquet"))
-    parser.add_argument("--extra-sft-parquet", type=Path, default=None, help="Optional pivoted EN<->NAH parquet")
-    parser.add_argument("--val-parquet", type=Path, default=Path("/content/data/val_sft.parquet"))
-    parser.add_argument("--output-dir", type=Path, default=Path("/content/checkpoints/stage2_sft_lora"))
     parser.add_argument(
-        "--merged-dir", type=Path, default=Path("/content/checkpoints/qwen35_4b_tlahtolli_v21_merged")
+        "--stage1-model", type=str, default="/content/checkpoints/stage1_cpt_merged"
+    )
+    parser.add_argument(
+        "--train-parquet", type=Path, default=Path("/content/data/stage2_sft.parquet")
+    )
+    parser.add_argument(
+        "--extra-sft-parquet", type=Path, default=None, help="Optional pivoted EN<->NAH parquet"
+    )
+    parser.add_argument("--val-parquet", type=Path, default=Path("/content/data/val_sft.parquet"))
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path("/content/checkpoints/stage2_sft_lora")
+    )
+    parser.add_argument(
+        "--merged-dir",
+        type=Path,
+        default=Path("/content/checkpoints/qwen35_4b_tlahtolli_v21_merged"),
     )
     parser.add_argument("--max-seq-length", type=int, default=2048)
     parser.add_argument("--lora-r", type=int, default=32)
@@ -160,7 +195,11 @@ def main() -> None:
         False if args.grad_ckpt == "none" else (True if args.grad_ckpt == "true" else "unsloth")
     )
     if args.full_finetuning:
-        print(f"[stage2] FULL bf16 SFT enabled (grad_ckpt={gc_arg}, optim={args.optim}, lr={args.lr})", flush=True)
+        print(
+            f"[stage2] FULL bf16 SFT enabled (grad_ckpt={gc_arg}, "
+            f"optim={args.optim}, lr={args.lr})",
+            flush=True,
+        )
         if gc_arg is False and hasattr(model, "gradient_checkpointing_disable"):
             model.gradient_checkpointing_disable()
     else:
@@ -206,7 +245,11 @@ def main() -> None:
     if args.extra_sft_parquet and args.extra_sft_parquet.exists():
         extra_raw = load_dataset("parquet", data_files=str(args.extra_sft_parquet), split="train")
         train_list.extend({"messages": m} for m in extra_raw["messages"])
-        print(f"[stage2] Added {len(extra_raw):,} pivoted EN<->NAH SFT turns from {args.extra_sft_parquet}", flush=True)
+        print(
+            f"[stage2] Added {len(extra_raw):,} pivoted EN<->NAH SFT turns "
+            f"from {args.extra_sft_parquet}",
+            flush=True,
+        )
     val_list = [{"messages": m} for m in val_raw["messages"]]
 
     if args.replay_ratio > 0:
@@ -221,7 +264,7 @@ def main() -> None:
     train_formatted = format_chat_texts(train_list, tokenizer)
     val_formatted = format_chat_texts(val_list, tokenizer)
 
-    # Sanity-check exact response delimiter in formatted text before attaching train_on_responses_only
+    # Sanity-check exact response delimiter before attaching train_on_responses_only
     sample_txt = train_formatted[0]["text"]
     print(f"[stage2] Sample rendered SFT turn:\n{sample_txt[:500]}\n---", flush=True)
     if "<|im_start|>assistant\n<think>\n\n</think>\n\n" in sample_txt:
@@ -233,7 +276,10 @@ def main() -> None:
     text_tok = getattr(tokenizer, "tokenizer", tokenizer)
     train_ds = Dataset.from_list(train_formatted)
     val_ds = Dataset.from_list(val_formatted)
-    print(f"[stage2] Final Stage-2 train examples: {len(train_ds):,} | val examples: {len(val_ds):,}", flush=True)
+    print(
+        f"[stage2] Final Stage-2 train examples: {len(train_ds):,} | val examples: {len(val_ds):,}",
+        flush=True,
+    )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     trainer = SFTTrainer(
@@ -319,12 +365,19 @@ def main() -> None:
 
     if not args.skip_merge:
         if args.full_finetuning:
-            print(f"[stage2] Full bf16 SFT model saved at {args.output_dir}; symlinking to {args.merged_dir}", flush=True)
+            print(
+                f"[stage2] Full bf16 SFT model saved at {args.output_dir}; "
+                f"symlinking to {args.merged_dir}",
+                flush=True,
+            )
             args.merged_dir.parent.mkdir(parents=True, exist_ok=True)
             if not (args.merged_dir.exists() or args.merged_dir.is_symlink()):
                 args.merged_dir.symlink_to(args.output_dir.resolve())
         else:
-            print(f"[stage2] Merging Stage-2 SFT LoRA into final bf16 at {args.merged_dir}...", flush=True)
+            print(
+                f"[stage2] Merging Stage-2 SFT LoRA into final bf16 at {args.merged_dir}...",
+                flush=True,
+            )
             args.merged_dir.mkdir(parents=True, exist_ok=True)
             model.save_pretrained_merged(
                 str(args.merged_dir),

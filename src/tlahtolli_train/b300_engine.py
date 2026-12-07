@@ -12,12 +12,13 @@ Verified on NVIDIA B300 / B200 (PyTorch 2.12+cu130, Triton 3.9.0, TorchAO 0.18.0
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import torch
     from torch import nn
 
@@ -272,9 +273,7 @@ class FP32MasterOptimizer:
 
         grad_norm = 0.0
         if active_masters:
-            grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(active_masters, max_grad_norm).item()
-            )
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(active_masters, max_grad_norm).item())
 
         for opt in self.optimizers:
             opt.step()
@@ -505,9 +504,7 @@ def save_clean_bf16_checkpoint(
     # Restore use_cache=True in exported config.json so inference/eval runs cached!
     orig_use_cache = getattr(model.config, "use_cache", None)
     text_cfg = (
-        model.config.get_text_config()
-        if hasattr(model.config, "get_text_config")
-        else model.config
+        model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
     )
     orig_text_use_cache = getattr(text_cfg, "use_cache", None)
     try:
