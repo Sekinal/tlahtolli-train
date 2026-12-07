@@ -690,7 +690,7 @@ def main() -> None:
         # Phase-2B decays polish_lr_ratio (0.20) -> 0.02 so gold polish has healthy LR budget!
         if polish_steps > 0 and step > polish_start_step:
             prog = min(1.0, (step - 1 - polish_start_step) / max(1, polish_steps))
-            p_min = 0.02
+            p_min = min(0.02, args.polish_lr_ratio)
             mult = p_min + (args.polish_lr_ratio - p_min) * 0.5 * (1.0 + math.cos(math.pi * prog))
         else:
             p2a_total = polish_start_step if polish_steps > 0 else total_steps
@@ -815,7 +815,7 @@ def main() -> None:
         neft_handle.remove()
 
     # Always also save final post-polish weights so we can A/B test best vs polish_final on dev!
-    if polish_batches:
+    if polish_steps > 0:
         polish_dir = args.output_dir / "polish_final"
         save_clean_bf16_checkpoint(model, tokenizer, polish_dir)
         print(f"[frontier_sft_v3] Saved final post-polish weights -> {polish_dir}", flush=True)

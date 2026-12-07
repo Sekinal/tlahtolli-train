@@ -1,0 +1,474 @@
+{
+  "elapsed_sec": 161.4,
+  "mean_chrfpp_all": 28.36,
+  "mean_chrfpp_to_nah": 23.53,
+  "mean_chrfpp_to_nah_inali": 26.06,
+  "mean_chrfpp_from_nah": 33.18,
+  "benchmarks": {
+    "americasnlp2021_dev_es_to_nah": {
+      "n": 150,
+      "chrfpp": 23.57,
+      "chrfpp_inali": 26.89,
+      "bleu": 3.63,
+      "samples": [
+        {
+          "src": "Tener un jardín no es todo diversión y juegos, pero yo lo disfruto.",
+          "ref": "quipiya ce xochitla amo nochi yolpaquiztli ihuan mahuiltilztli, zan na nechyolpactia.",
+          "pred": "Xochimilli amo san ce tlamantli quiihtosnequi ihuan noihqui ahuiltl, nozo nehua nic pactia."
+        },
+        {
+          "src": "Me enfadaría saber que habían financiado la corporación.",
+          "ref": "Tlahuel nimoxicozquia tlan nicmatizquia quimacaqueh tomintzin.",
+          "pred": "Nehua onicualitquizani tla oquintlacohuiani."
+        },
+        {
+          "src": "Espero que este problema te haya dado un nuevo entusiasmo.",
+          "ref": "Nicchia inin problema mitzmaca yancuic entusiasmo",
+          "pred": "Nic chia inin cualantli teca occe yancuic tequiti."
+        },
+        {
+          "src": "Le dijimos a todo el mundo todo acerca del asunto.",
+          "ref": "tiquilihqueh nochin tlen nihin tequitl",
+          "pred": "Timoillihqueh nochi tlen tlamantli."
+        },
+        {
+          "src": "Ella no mencionó si iba a regresar o no.",
+          "ref": "yehhua amo quiilih xamoquepazquia o amo",
+          "pred": "Yehua amo oquihto tla hualaz nozo amo."
+        }
+      ]
+    },
+    "americasnlp2021_dev_nah_to_es": {
+      "n": 150,
+      "chrfpp": 31.33,
+      "chrfpp_inali": 31.33,
+      "bleu": 11.58,
+      "samples": [
+        {
+          "src": "quipiya ce xochitla amo nochi yolpaquiztli ihuan mahuiltilztli, zan na nechyolpactia.",
+          "ref": "Tener un jardín no es todo diversión y juegos, pero yo lo disfruto.",
+          "pred": "tiene un jardín, no todo el tiempo está alegre y divirtiéndose, sólo yo me divierto."
+        },
+        {
+          "src": "Tlahuel nimoxicozquia tlan nicmatizquia quimacaqueh tomintzin.",
+          "ref": "Me enfadaría saber que habían financiado la corporación.",
+          "pred": "Me enojaría mucho si supiera que le dieron dinero."
+        },
+        {
+          "src": "Nicchia inin problema mitzmaca yancuic entusiasmo",
+          "ref": "Espero que este problema te haya dado un nuevo entusiasmo.",
+          "pred": "Espero que este problema te dé nuevo entusiasmo"
+        },
+        {
+          "src": "tiquilihqueh nochin tlen nihin tequitl",
+          "ref": "Le dijimos a todo el mundo todo acerca del asunto.",
+          "pred": "le dijimos todo lo que de este trabajo"
+        },
+        {
+          "src": "yehhua amo quiilih xamoquepazquia o amo",
+          "ref": "Ella no mencionó si iba a regresar o no.",
+          "pred": "él no le dijo que regresaría o no"
+        }
+      ]
+    },
+    "bouquet_dev_azz_to_en": {
+      "n": 150,
+      "chrfpp": 33.3,
+      "chrfpp_inali": 33.3,
+      "bleu": 13.59,
+      "samples": [
+        {
+          "src": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "ref": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "pred": "\"The dishes made with the 'mahshi' plant are very similar to those found in other parts of the continent.\""
+        },
+        {
+          "src": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "ref": "In Egypt usually it's stuffed with rice and veggies.",
+          "pred": "Egypt is always struggling to feed its population."
+        },
+        {
+          "src": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "ref": "In the levant they stuff it with meat as well.",
+          "pred": "The Levantine region is also rich in meat."
+        },
+        {
+          "src": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "ref": "Ways to get rid of negative energy.",
+          "pred": "Themes to fight against evil spirits:"
+        },
+        {
+          "src": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "ref": "Walking in the open air, even if it's for 10 minutes a day.",
+          "pred": "Walk in the wind for ten minutes a day."
+        }
+      ]
+    },
+    "bouquet_dev_azz_to_es": {
+      "n": 150,
+      "chrfpp": 37.02,
+      "chrfpp_inali": 37.02,
+      "bleu": 17.23,
+      "samples": [
+        {
+          "src": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "\"Las preparaciones de la comida indígena \" son diferentes en cada pueblo."
+        },
+        {
+          "src": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "Egipto siempre se llena de arroz y verduras."
+        },
+        {
+          "src": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "En la región de Levante también se llena de carne."
+        },
+        {
+          "src": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "Ideas para combatir los malos espíritus:"
+        },
+        {
+          "src": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "Camina en el aire aunque diez minutos al día."
+        }
+      ]
+    },
+    "bouquet_dev_en_to_azz": {
+      "n": 150,
+      "chrfpp": 24.18,
+      "chrfpp_inali": 25.28,
+      "bleu": 3.27,
+      "samples": [
+        {
+          "src": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "ref": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "pred": "In taol xinach nochi mopatla de se talmanic ihuan ocse."
+        },
+        {
+          "src": "In Egypt usually it's stuffed with rice and veggies.",
+          "ref": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "pred": "Uan itech in Ejestado de Unidos kachi kikuij in arroz uan kilit."
+        },
+        {
+          "src": "In the levant they stuff it with meat as well.",
+          "ref": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "pred": "No kitaliliah, nen, tapalol, kitaliliah inakayo."
+        },
+        {
+          "src": "Ways to get rid of negative energy.",
+          "ref": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "pred": "Keniuj se kichiuas tein tapaleuis maj amo techkuilikan in tochikaualis."
+        },
+        {
+          "src": "Walking in the open air, even if it's for 10 minutes a day.",
+          "ref": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "pred": "Maj se nejnemi itech in ejekat, maski maj se kitamota majtakti minuto itech se tonal."
+        }
+      ]
+    },
+    "bouquet_dev_en_to_nhe": {
+      "n": 150,
+      "chrfpp": 18.21,
+      "chrfpp_inali": 23.62,
+      "bleu": 2.04,
+      "samples": [
+        {
+          "src": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "ref": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "pred": "In \"dolma\" tlahuel mopatla ce tlalli ihuicpa occe."
+        },
+        {
+          "src": "In Egypt usually it's stuffed with rice and veggies.",
+          "ref": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "pred": "Pan Egipto nochipa quimacah arroz huan quentzin quilitl."
+        },
+        {
+          "src": "In the levant they stuff it with meat as well.",
+          "ref": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "pred": "Tlaixpamitl quitemiliah nacatl nouhquiya."
+        },
+        {
+          "src": "Ways to get rid of negative energy.",
+          "ref": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "pred": "Tlen techpaleuis tikixtisej kampa timoketsaj ika se kuesoli"
+        },
+        {
+          "src": "Walking in the open air, even if it's for 10 minutes a day.",
+          "ref": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "pred": "Moxitlahua pan ohtli, iuhcatzan ma pano mahtlactli cahuitl pan ce tonatiuh."
+        }
+      ]
+    },
+    "bouquet_dev_en_to_nlv": {
+      "n": 150,
+      "chrfpp": 21.22,
+      "chrfpp_inali": 22.36,
+      "bleu": 0.71,
+      "samples": [
+        {
+          "src": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "ref": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "pred": "tlamantli tlakualli"
+        },
+        {
+          "src": "In Egypt usually it's stuffed with rice and veggies.",
+          "ref": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "pred": "Egiptohtin nochipa arrioxah wan kilitl kiywih."
+        },
+        {
+          "src": "In the levant they stuff it with meat as well.",
+          "ref": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "pred": "noihki kichihchihuah nakatamalli"
+        },
+        {
+          "src": "Ways to get rid of negative energy.",
+          "ref": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "pred": "Tlen techpalewis ika tlen amo kuali"
+        },
+        {
+          "src": "Walking in the open air, even if it's for 10 minutes a day.",
+          "ref": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "pred": "mosewihtok tonayan, maski ma kiyawto"
+        }
+      ]
+    },
+    "bouquet_dev_es_to_azz": {
+      "n": 150,
+      "chrfpp": 28.77,
+      "chrfpp_inali": 29.62,
+      "bleu": 5.13,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "pred": "In mahchimeh de nochi in talmeh mopatatiyohueh."
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "pred": "Uan itech in altepet Egipto, kemej nochipa onkak arroz, kikuaj nochi in tonal uan in xiujtokalis kintemiliaj."
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "pred": "Ne ajkopatokniuan no kitaliliaj nakat."
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "pred": "Keniuj in mochiuas in tekit itech nochi in ueyialtepet:"
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "pred": "Maj se nejnemi kuoujtaj ejkaujtika majtakti tonal."
+        }
+      ]
+    },
+    "bouquet_dev_es_to_nhe": {
+      "n": 150,
+      "chrfpp": 22.76,
+      "chrfpp_inali": 27.7,
+      "bleu": 3.45,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "pred": "In mahchihualmeh tlen \"dolma\" achiuhqui mohuehcahua in cecni ihuan occecan."
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "pred": "Pan Egipto, nochipa quicuah arroz huan quilitl."
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "pred": "Nopa levita nojkia motlaniyaya ika tlakualistli tlen levitamej uan tlen sekinok maseualmej tlen itstoyaj ipan nopa altepetl."
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "pred": "Tlen mochiuas tlen amo eltok pan tlajneneuilyotl katli kipixtos tlatsonkueptli se machiotlajtoli uan ni tlanejneuilyotl."
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "pred": "Pasej ten quentzi majtlactli minutos pan se tonal."
+        }
+      ]
+    },
+    "bouquet_dev_es_to_nlv": {
+      "n": 150,
+      "chrfpp": 26.03,
+      "chrfpp_inali": 26.95,
+      "bleu": 2.5,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "pred": "In mahchianimeh de nochi tlaltikpaktli tlatlamantli kichiwah inin tlakwalli."
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "pred": "Egippto kuawcholtin nochipa arros iwan kilitl kintlaliliah."
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "pred": "Noyohki in masewaltlakwalli motekiwia in ompa Tlaxcallan."
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "pred": "Kenin se kixitinis inon tlasesekayotl"
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "pred": "10 minutos tonayan xinehnemi ejkatok"
+        }
+      ]
+    },
+    "bouquet_dev_nhe_to_en": {
+      "n": 150,
+      "chrfpp": 31.22,
+      "chrfpp_inali": 31.22,
+      "bleu": 11.11,
+      "samples": [
+        {
+          "src": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "ref": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "pred": "The preparation of this food varies by region."
+        },
+        {
+          "src": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "ref": "In Egypt usually it's stuffed with rice and veggies.",
+          "pred": "In Egypt, they place rice and corn in the soil."
+        },
+        {
+          "src": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "ref": "In the levant they stuff it with meat as well.",
+          "pred": "In the Levantine region, meat is also put in."
+        },
+        {
+          "src": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "ref": "Ways to get rid of negative energy.",
+          "pred": "Common Voice Dataset:"
+        },
+        {
+          "src": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "ref": "Walking in the open air, even if it's for 10 minutes a day.",
+          "pred": "You must walk a circle in front of the house every 10 minutes."
+        }
+      ]
+    },
+    "bouquet_dev_nhe_to_es": {
+      "n": 150,
+      "chrfpp": 33.02,
+      "chrfpp_inali": 33.02,
+      "bleu": 12.29,
+      "samples": [
+        {
+          "src": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "La forma de preparar la comida varía por región."
+        },
+        {
+          "src": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "En Egipto, de plano echa arroz y semilla seca."
+        },
+        {
+          "src": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "En la parte de arriba también le ponen carne."
+        },
+        {
+          "src": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "Delincuencia organizada;"
+        },
+        {
+          "src": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "Deberás caminar durante 10 minutos en círculo."
+        }
+      ]
+    },
+    "bouquet_dev_nlv_to_en": {
+      "n": 150,
+      "chrfpp": 32.51,
+      "chrfpp_inali": 32.51,
+      "bleu": 9.2,
+      "samples": [
+        {
+          "src": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "ref": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "pred": "The sign \"dolma\" is unique to this region of the city."
+        },
+        {
+          "src": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "ref": "In Egypt usually it's stuffed with rice and veggies.",
+          "pred": "In Egypt, rice and corn are sometimes mixed."
+        },
+        {
+          "src": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "ref": "In the levant they stuff it with meat as well.",
+          "pred": "In the Levitic, there is also a lot of meat."
+        },
+        {
+          "src": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "ref": "Ways to get rid of negative energy.",
+          "pred": "How to fight bad air:"
+        },
+        {
+          "src": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "ref": "Walking in the open air, even if it's for 10 minutes a day.",
+          "pred": "Walking in the park for about ten minutes every day."
+        }
+      ]
+    },
+    "bouquet_dev_nlv_to_es": {
+      "n": 150,
+      "chrfpp": 33.84,
+      "chrfpp_inali": 33.84,
+      "bleu": 11.43,
+      "samples": [
+        {
+          "src": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "La escritura del idioma náhuatl \"dolma\" se escribe de diferentes maneras en el país."
+        },
+        {
+          "src": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "En Egipto, a veces le ponen arroz a los frijoles."
+        },
+        {
+          "src": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "También en la región de Levante se llena de carne."
+        },
+        {
+          "src": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "Cómo se puede vencer el mal aire:"
+        },
+        {
+          "src": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "Caminas en el parque, como 10 minutos al día."
+        }
+      ]
+    }
+  },
+  "model": "/root/work/checkpoints/exp002_sft_branchA_trunk_ce_muon/polish_final",
+  "split": "dev",
+  "max_samples": 150
+}

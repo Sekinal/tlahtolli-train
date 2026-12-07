@@ -1,0 +1,408 @@
+{
+  "elapsed_sec": 273.3,
+  "mean_chrfpp_all": 32.12,
+  "mean_chrfpp_to_nah": 27.22,
+  "mean_chrfpp_to_nah_inali": 30.0,
+  "mean_chrfpp_from_nah": 37.02,
+  "benchmarks": {
+    "bouquet_test_azz_to_en": {
+      "n": 300,
+      "chrfpp": 35.81,
+      "chrfpp_inali": 35.81,
+      "bleu": 16.76,
+      "samples": [
+        {
+          "src": "\"Tiueli tikchiuas nenken se pasta \"\"Pastitsio\"\" ka se salsa nitokay bechamel.\"",
+          "ref": "You can easily make pasta \"Pastitsio\" with bechamel.",
+          "pred": "You can make it like a pasta with a béchamel sauce."
+        },
+        {
+          "src": "Nochi ten tikmonekiltia yej pasta, nakat tatetek, xonakat, leche, harina uan ta tikneki se piotet.",
+          "ref": "All you will need is pasta, ground beef, onions, milk, flour, and an egg if you'd like.",
+          "pred": "Everything you need: pasta, meat, vegetables, milk, flour, and an egg."
+        },
+        {
+          "src": "Tsoyoni in nakat tatetek ka in xonakat, xkixti uan xtali nepakatsin se tepitsin.",
+          "ref": "Sauté the ground beef with the onions and put it aside.",
+          "pred": "Fry the meat with chopped onions, remove it, and set it aside."
+        },
+        {
+          "src": "Xikmolonti in pasta uan xikajchiua den tekol kuak yo yetos ya.",
+          "ref": "Boil the pasta and remove it from the heat.",
+          "pred": "Boil the pasta and prepare the charcoal once it's done."
+        },
+        {
+          "src": "Xichiua in salsa bechamel nemachtsin uan kuak seseyas pantalili in piotet.",
+          "ref": "Make the bechamel slowly and add the egg when it cools down.",
+          "pred": "Make the béchamel sauce for the little one, and once it's cool, add the egg."
+        }
+      ]
+    },
+    "bouquet_test_azz_to_es": {
+      "n": 300,
+      "chrfpp": 41.6,
+      "chrfpp_inali": 41.6,
+      "bleu": 22.66,
+      "samples": [
+        {
+          "src": "\"Tiueli tikchiuas nenken se pasta \"\"Pastitsio\"\" ka se salsa nitokay bechamel.\"",
+          "ref": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "pred": "\"Usted puede hacer una pasta como la pasta de tomate con una salsa que se llama bechamel.\""
+        },
+        {
+          "src": "Nochi ten tikmonekiltia yej pasta, nakat tatetek, xonakat, leche, harina uan ta tikneki se piotet.",
+          "ref": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "pred": "Todo lo que quieres es pasta, carne duro, cebolla, leche, harina y quieres un huevo."
+        },
+        {
+          "src": "Tsoyoni in nakat tatetek ka in xonakat, xkixti uan xtali nepakatsin se tepitsin.",
+          "ref": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "pred": "Fry la carne en trozos con la cebolla, saqué y pon un poco de esa."
+        },
+        {
+          "src": "Xikmolonti in pasta uan xikajchiua den tekol kuak yo yetos ya.",
+          "ref": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "pred": "Hierve la pasta y hazla de la masa cuando ya esté cocida."
+        },
+        {
+          "src": "Xichiua in salsa bechamel nemachtsin uan kuak seseyas pantalili in piotet.",
+          "ref": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "pred": "Haz la salsa bechamel, mi amor y cuando esté fría, echa el huevo."
+        }
+      ]
+    },
+    "bouquet_test_en_to_azz": {
+      "n": 300,
+      "chrfpp": 27.53,
+      "chrfpp_inali": 28.58,
+      "bleu": 5.34,
+      "samples": [
+        {
+          "src": "You can easily make pasta \"Pastitsio\" with bechamel.",
+          "ref": "\"Tiueli tikchiuas nenken se pasta \"\"Pastitsio\"\" ka se salsa nitokay bechamel.\"",
+          "pred": "No kualtia se kichiua pastitsio ika bechamel."
+        },
+        {
+          "src": "All you will need is pasta, ground beef, onions, milk, flour, and an egg if you'd like.",
+          "ref": "Nochi ten tikmonekiltia yej pasta, nakat tatetek, xonakat, leche, harina uan ta tikneki se piotet.",
+          "pred": "Sayoj moneki pasta, nakat molonki, xonakatl, leche, harina uan se piotet komo se kineki."
+        },
+        {
+          "src": "Sauté the ground beef with the onions and put it aside.",
+          "ref": "Tsoyoni in nakat tatetek ka in xonakat, xkixti uan xtali nepakatsin se tepitsin.",
+          "pred": "Ika xonakatl, in pitzonakatl moxolonis uan seko motlalis."
+        },
+        {
+          "src": "Boil the pasta and remove it from the heat.",
+          "ref": "Xikmolonti in pasta uan xikajchiua den tekol kuak yo yetos ya.",
+          "pred": "Kimanaj in pasta uan kitemouaj ya."
+        },
+        {
+          "src": "Make the bechamel slowly and add the egg when it cools down.",
+          "ref": "Xichiua in salsa bechamel nemachtsin uan kuak seseyas pantalili in piotet.",
+          "pred": "Kichiuaj in bechamel yolik uan kitaliliaj in piotet, de oksi ya in bechamel."
+        }
+      ]
+    },
+    "bouquet_test_en_to_nhe": {
+      "n": 300,
+      "chrfpp": 21.63,
+      "chrfpp_inali": 27.61,
+      "bleu": 3.12,
+      "samples": [
+        {
+          "src": "You can easily make pasta \"Pastitsio\" with bechamel.",
+          "ref": "Amo ohwi tichiwas pasta tlakwalli keh \"Pastitsio\" ika bechamel.",
+          "pred": "Hueliz tihchihuaz pastitsio ica bechamel."
+        },
+        {
+          "src": "All you will need is pasta, ground beef, onions, milk, flour, and an egg if you'd like.",
+          "ref": "Nochi tlen moneki eli pasta tlakwalli, nakatl tlen tehtekitok, xonakatl, lechi, harina wan, tlah tikneki se, tekistli.",
+          "pred": "Nochi tlen monequiz: pasta, nacatl cuechtic, xonacatl, chichihualayotl, textli, ce totoltetl tlan ticnequi."
+        },
+        {
+          "src": "Sauté the ground beef with the onions and put it aside.",
+          "ref": "Xitsoyoni nakatl tlen tehtekitok ika xonakatl wan xikawa kentsi.",
+          "pred": "Tlatzoyontli ica nacatl, xonacatl huan quicahua."
+        },
+        {
+          "src": "Boil the pasta and remove it from the heat.",
+          "ref": "Ximoloni pasta wan xikixti kanpa titl kema kwali itstos.",
+          "pred": "Quipahuacac elotl huan quiquixtihqui tlixictli."
+        },
+        {
+          "src": "Make the bechamel slowly and add the egg when it cools down.",
+          "ref": "Ika malwili xikwalchihchiwa bechamel wan xitlalili tekistli kema mosesewis.",
+          "pred": "Xijchihua bechamel yolic huan quema itztoc, xijtlali totoltetl."
+        }
+      ]
+    },
+    "bouquet_test_en_to_nlv": {
+      "n": 300,
+      "chrfpp": 25.81,
+      "chrfpp_inali": 26.83,
+      "bleu": 3.81,
+      "samples": [
+        {
+          "src": "You can easily make pasta \"Pastitsio\" with bechamel.",
+          "ref": "Kualtis tikchiwas amo owih tlakuialli pasta kiliah “Pastitsio” ika bechamel.",
+          "pred": "welis tikchiwas pastitsio ika bechamel"
+        },
+        {
+          "src": "All you will need is pasta, ground beef, onions, milk, flour, and an egg if you'd like.",
+          "ref": "San tiknehnekis yen pasta, nakatl tlakuechilli, xonakatl, leche, harina iwan, tla tiknekis, se tekuistli.",
+          "pred": "San moneki pasta, nakatl tlatextli, xonakatl, chichihualayotl, tixtli iwan se totoltetl tla tikneki."
+        },
+        {
+          "src": "Sauté the ground beef with the onions and put it aside.",
+          "ref": "Xiktzoyoni nakatl tlakuechilli iwan xonakatl iwan nepatzin xikonkawa se kawtzintli.",
+          "pred": "Tikmanas in nakatl in ye tlatextli ika xonakatl iwan tiktlalis sekni"
+        },
+        {
+          "src": "Boil the pasta and remove it from the heat.",
+          "ref": "Xikposoni pasta iwan xikixti itech tlitl ihkuak yikualli kahki.",
+          "pred": "xikposoni in pasta, iwan xikixti"
+        },
+        {
+          "src": "Make the bechamel slowly and add the egg when it cools down.",
+          "ref": "Xikchiwa yen molli bechamel san kualli iwan xiktlalili yen tekuistli ihkuak yoseseyak.",
+          "pred": "xikchihchihua in bechamel yolik iwan ihkuak yoseseyak xiktlalili in totoltetl"
+        }
+      ]
+    },
+    "bouquet_test_es_to_azz": {
+      "n": 300,
+      "chrfpp": 33.69,
+      "chrfpp_inali": 34.53,
+      "bleu": 9.95,
+      "samples": [
+        {
+          "src": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "ref": "\"Tiueli tikchiuas nenken se pasta \"\"Pastitsio\"\" ka se salsa nitokay bechamel.\"",
+          "pred": "Uelis tikchiuas pasta al \"Pastitsio\" ika bechamel."
+        },
+        {
+          "src": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "ref": "Nochi ten tikmonekiltia yej pasta, nakat tatetek, xonakat, leche, harina uan ta tikneki se piotet.",
+          "pred": "Nochi tein moneki, pasta, nakat tatejtektik, xonakat, leche, harina uan komo se kineki se piotet."
+        },
+        {
+          "src": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "ref": "Tsoyoni in nakat tatetek ka in xonakat, xkixti uan xtali nepakatsin se tepitsin.",
+          "pred": "Xikpatska in nakat tein tiktetexoj uan xiksejkotili iuan xonakat uan xikaua se lado."
+        },
+        {
+          "src": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "ref": "Xikmolonti in pasta uan xikajchiua den tekol kuak yo yetos ya.",
+          "pred": "Kimanaj in pasta uan kitemouaj ijuak oksi."
+        },
+        {
+          "src": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "ref": "Xichiua in salsa bechamel nemachtsin uan kuak seseyas pantalili in piotet.",
+          "pred": "Kuali se kiyekchiua in bechamel uan se kipantalilia in piotet keman sesekya ya."
+        }
+      ]
+    },
+    "bouquet_test_es_to_nhe": {
+      "n": 300,
+      "chrfpp": 24.99,
+      "chrfpp_inali": 31.92,
+      "bleu": 4.24,
+      "samples": [
+        {
+          "src": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "ref": "Amo ohwi tichiwas pasta tlakwalli keh \"Pastitsio\" ika bechamel.",
+          "pred": "Hueliz ticcuaixpahuiz \"pastitsio\" ica bechamel."
+        },
+        {
+          "src": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "ref": "Nochi tlen moneki eli pasta tlakwalli, nakatl tlen tehtekitok, xonakatl, lechi, harina wan, tlah tikneki se, tekistli.",
+          "pred": "Nochi tlen monequi tixtli, nacatl tlatetecuinolli, xonacatl, chichihualayotl, textli huan tlan ticnequi ce totoltetl."
+        },
+        {
+          "src": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "ref": "Xitsoyoni nakatl tlen tehtekitok ika xonakatl wan xikawa kentsi.",
+          "pred": "Xictzoyoni nacatl tlen tlatetectli ica xonacatl huan xiccuapili ceccoyoc."
+        },
+        {
+          "src": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "ref": "Ximoloni pasta wan xikixti kanpa titl kema kwali itstos.",
+          "pred": "Xijpataqui tixti huan quema ya tlamis, xijquixti tlen tlixictli."
+        },
+        {
+          "src": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "ref": "Ika malwili xikwalchihchiwa bechamel wan xitlalili tekistli kema mosesewis.",
+          "pred": "Xicchihua in chilmolli ica bechamel, xictlalili in totoltetl ihcuac yotlazceh."
+        }
+      ]
+    },
+    "bouquet_test_es_to_nlv": {
+      "n": 300,
+      "chrfpp": 29.69,
+      "chrfpp_inali": 30.53,
+      "bleu": 4.56,
+      "samples": [
+        {
+          "src": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "ref": "Kualtis tikchiwas amo owih tlakuialli pasta kiliah “Pastitsio” ika bechamel.",
+          "pred": "Weli tikchiwa pasta al Pastitsio ika bechamel"
+        },
+        {
+          "src": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "ref": "San tiknehnekis yen pasta, nakatl tlakuechilli, xonakatl, leche, harina iwan, tla tiknekis, se tekuistli.",
+          "pred": "Nochi tlen tikneki, tixtli, nakatl tlatetektli, xonakatl, chichihualayotl, tixtli iwan tla tikneki se totoltetl."
+        },
+        {
+          "src": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "ref": "Xiktzoyoni nakatl tlakuechilli iwan xonakatl iwan nepatzin xikonkawa se kawtzintli.",
+          "pred": "Xikxaxamatzakan nakatl iwan xonakatl iwan kolantoh, xikxelokan."
+        },
+        {
+          "src": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "ref": "Xikposoni pasta iwan xikixti itech tlitl ihkuak yikualli kahki.",
+          "pred": "xikposoni in tixtli iwan san niman ihkuak ye tlaxkalli xikpixkilti"
+        },
+        {
+          "src": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "ref": "Xikchiwa yen molli bechamel san kualli iwan xiktlalili yen tekuistli ihkuak yoseseyak.",
+          "pred": "Kwalli xikyektlali in chilmolli, ihkuak yoseseyak xiktlalili in totoltetl."
+        }
+      ]
+    },
+    "bouquet_test_nhe_to_en": {
+      "n": 300,
+      "chrfpp": 34.53,
+      "chrfpp_inali": 34.53,
+      "bleu": 16.16,
+      "samples": [
+        {
+          "src": "Amo ohwi tichiwas pasta tlakwalli keh \"Pastitsio\" ika bechamel.",
+          "ref": "You can easily make pasta \"Pastitsio\" with bechamel.",
+          "pred": "It's not difficult to make pasta like \"Pasta alla Bolognese\" with béchamel sauce."
+        },
+        {
+          "src": "Nochi tlen moneki eli pasta tlakwalli, nakatl tlen tehtekitok, xonakatl, lechi, harina wan, tlah tikneki se, tekistli.",
+          "ref": "All you will need is pasta, ground beef, onions, milk, flour, and an egg if you'd like.",
+          "pred": "Everything you need is pasta, meat, onion, milk, flour, and, if you want, eggs."
+        },
+        {
+          "src": "Xitsoyoni nakatl tlen tehtekitok ika xonakatl wan xikawa kentsi.",
+          "ref": "Sauté the ground beef with the onions and put it aside.",
+          "pred": "Fry the meat with chopped onions and let it sit for a few minutes."
+        },
+        {
+          "src": "Ximoloni pasta wan xikixti kanpa titl kema kwali itstos.",
+          "ref": "Boil the pasta and remove it from the heat.",
+          "pred": "Boil the pasta and remove it from the fire when it is cooked."
+        },
+        {
+          "src": "Ika malwili xikwalchihchiwa bechamel wan xitlalili tekistli kema mosesewis.",
+          "ref": "Make the bechamel slowly and add the egg when it cools down.",
+          "pred": "Make the jam with care, and add it to the bread when it's cool."
+        }
+      ]
+    },
+    "bouquet_test_nhe_to_es": {
+      "n": 300,
+      "chrfpp": 37.14,
+      "chrfpp_inali": 37.14,
+      "bleu": 17.47,
+      "samples": [
+        {
+          "src": "Amo ohwi tichiwas pasta tlakwalli keh \"Pastitsio\" ika bechamel.",
+          "ref": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "pred": "No es difícil hacer pasta como \"Pasta de queso\" con bechamel."
+        },
+        {
+          "src": "Nochi tlen moneki eli pasta tlakwalli, nakatl tlen tehtekitok, xonakatl, lechi, harina wan, tlah tikneki se, tekistli.",
+          "ref": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "pred": "Todo lo que se necesita es pasta para la comida, carne que esta cortada, cebolla, leche, harina y, si quieres un huevo."
+        },
+        {
+          "src": "Xitsoyoni nakatl tlen tehtekitok ika xonakatl wan xikawa kentsi.",
+          "ref": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "pred": "Fry the meat that is cut with onion and leave it for a while."
+        },
+        {
+          "src": "Ximoloni pasta wan xikixti kanpa titl kema kwali itstos.",
+          "ref": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "pred": "Hierve la pasta y sacala de donde esta cuando esta bien."
+        },
+        {
+          "src": "Ika malwili xikwalchihchiwa bechamel wan xitlalili tekistli kema mosesewis.",
+          "ref": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "pred": "Haz la masa con cuidado y ponle masa cuando descansen."
+        }
+      ]
+    },
+    "bouquet_test_nlv_to_en": {
+      "n": 300,
+      "chrfpp": 35.71,
+      "chrfpp_inali": 35.71,
+      "bleu": 13.89,
+      "samples": [
+        {
+          "src": "Kualtis tikchiwas amo owih tlakuialli pasta kiliah “Pastitsio” ika bechamel.",
+          "ref": "You can easily make pasta \"Pastitsio\" with bechamel.",
+          "pred": "You can make pasta with béchamel sauce."
+        },
+        {
+          "src": "San tiknehnekis yen pasta, nakatl tlakuechilli, xonakatl, leche, harina iwan, tla tiknekis, se tekuistli.",
+          "ref": "All you will need is pasta, ground beef, onions, milk, flour, and an egg if you'd like.",
+          "pred": "You'll only need pasta, ground meat, onion, milk, flour, and, if you want, a can of beans."
+        },
+        {
+          "src": "Xiktzoyoni nakatl tlakuechilli iwan xonakatl iwan nepatzin xikonkawa se kawtzintli.",
+          "ref": "Sauté the ground beef with the onions and put it aside.",
+          "pred": "Fry the ground meat with onion and leave a little bit."
+        },
+        {
+          "src": "Xikposoni pasta iwan xikixti itech tlitl ihkuak yikualli kahki.",
+          "ref": "Boil the pasta and remove it from the heat.",
+          "pred": "Boil the pasta and remove it from the heat once it is cooked."
+        },
+        {
+          "src": "Xikchiwa yen molli bechamel san kualli iwan xiktlalili yen tekuistli ihkuak yoseseyak.",
+          "ref": "Make the bechamel slowly and add the egg when it cools down.",
+          "pred": "Make the béchamel sauce well, and add the cheese once it has cooled."
+        }
+      ]
+    },
+    "bouquet_test_nlv_to_es": {
+      "n": 300,
+      "chrfpp": 37.32,
+      "chrfpp_inali": 37.32,
+      "bleu": 15.99,
+      "samples": [
+        {
+          "src": "Kualtis tikchiwas amo owih tlakuialli pasta kiliah “Pastitsio” ika bechamel.",
+          "ref": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "pred": "Puedes hacer una pasta muy fácil llamada \"Pasta de Bechamel\"."
+        },
+        {
+          "src": "San tiknehnekis yen pasta, nakatl tlakuechilli, xonakatl, leche, harina iwan, tla tiknekis, se tekuistli.",
+          "ref": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "pred": "Solo necesitas pasta, carne molida, cebolla, leche, harina y, si quieres, un huevo."
+        },
+        {
+          "src": "Xiktzoyoni nakatl tlakuechilli iwan xonakatl iwan nepatzin xikonkawa se kawtzintli.",
+          "ref": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "pred": "Fry la carne en chile molido con cebolla y sal, y déjalo un rato."
+        },
+        {
+          "src": "Xikposoni pasta iwan xikixti itech tlitl ihkuak yikualli kahki.",
+          "ref": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "pred": "Hierve la pasta y sacálala del fuego cuando esté bien cocida."
+        },
+        {
+          "src": "Xikchiwa yen molli bechamel san kualli iwan xiktlalili yen tekuistli ihkuak yoseseyak.",
+          "ref": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "pred": "Haz el mole bechamel bien y pon el tequixquitl cuando ya esté frío."
+        }
+      ]
+    }
+  },
+  "model": "/root/work/checkpoints/exp002v2_sft_soup5050",
+  "split": "test",
+  "max_samples": 300
+}

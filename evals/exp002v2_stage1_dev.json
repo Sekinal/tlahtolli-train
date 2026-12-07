@@ -1,0 +1,474 @@
+{
+  "elapsed_sec": 324.2,
+  "mean_chrfpp_all": 25.66,
+  "mean_chrfpp_to_nah": 23.61,
+  "mean_chrfpp_to_nah_inali": 26.47,
+  "mean_chrfpp_from_nah": 27.7,
+  "benchmarks": {
+    "americasnlp2021_dev_es_to_nah": {
+      "n": 150,
+      "chrfpp": 22.47,
+      "chrfpp_inali": 25.48,
+      "bleu": 1.36,
+      "samples": [
+        {
+          "src": "Tener un jardín no es todo diversión y juegos, pero yo lo disfruto.",
+          "ref": "quipiya ce xochitla amo nochi yolpaquiztli ihuan mahuiltilztli, zan na nechyolpactia.",
+          "pred": "Amo san tlenon onka ipan xochitlalpan, san ika, ne nikuelita.[Nahuatl | variant: ngu | orthography: mixed | domain: news]"
+        },
+        {
+          "src": "Me enfadaría saber que habían financiado la corporación.",
+          "ref": "Tlahuel nimoxicozquia tlan nicmatizquia quimacaqueh tomintzin.",
+          "pred": "Nimoyolkokoskia nikmatis ke kitemakakej tomin in ueyialtepet.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Espero que este problema te haya dado un nuevo entusiasmo.",
+          "ref": "Nicchia inin problema mitzmaca yancuic entusiasmo",
+          "pred": "Nechyolpaktia inin tlahtolli.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Le dijimos a todo el mundo todo acerca del asunto.",
+          "ref": "tiquilihqueh nochin tlen nihin tequitl",
+          "pred": "Tinochtin otiquilhuihqueh nochi tlen opanoc.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ella no mencionó si iba a regresar o no.",
+          "ref": "yehhua amo quiilih xamoquepazquia o amo",
+          "pred": "Yehua amo oquihto tla mocuepaz noso amo.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "americasnlp2021_dev_nah_to_es": {
+      "n": 150,
+      "chrfpp": 28.36,
+      "chrfpp_inali": 28.36,
+      "bleu": 5.84,
+      "samples": [
+        {
+          "src": "quipiya ce xochitla amo nochi yolpaquiztli ihuan mahuiltilztli, zan na nechyolpactia.",
+          "ref": "Tener un jardín no es todo diversión y juegos, pero yo lo disfruto.",
+          "pred": "Tiene un jardín, no todo el placer y el entretenimiento, sólo yo me alegra.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Tlahuel nimoxicozquia tlan nicmatizquia quimacaqueh tomintzin.",
+          "ref": "Me enfadaría saber que habían financiado la corporación.",
+          "pred": "Me habría ahorrado mucho si supiera que me dieron dinero.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Nicchia inin problema mitzmaca yancuic entusiasmo",
+          "ref": "Espero que este problema te haya dado un nuevo entusiasmo.",
+          "pred": "Me gusta este problema porque te da nuevo entusiasmo.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "tiquilihqueh nochin tlen nihin tequitl",
+          "ref": "Le dijimos a todo el mundo todo acerca del asunto.",
+          "pred": "Le dijimos todo este trabajo.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "yehhua amo quiilih xamoquepazquia o amo",
+          "ref": "Ella no mencionó si iba a regresar o no.",
+          "pred": "Ella no le dijo que no regresara.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_azz_to_en": {
+      "n": 150,
+      "chrfpp": 27.79,
+      "chrfpp_inali": 27.79,
+      "bleu": 6.38,
+      "samples": [
+        {
+          "src": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "ref": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "pred": "\"Las comidas de 'mahshi' se preparan de manera muy diferente en cada pueblo.\"[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "ref": "In Egypt usually it's stuffed with rice and veggies.",
+          "pred": "In Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "ref": "In the levant they stuff it with meat as well.",
+          "pred": "In altepetl Levant, no ijkon moijtitemitiaj ka nakat.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "ref": "Ways to get rid of negative energy.",
+          "pred": "Ideas para combatir los malos espíritus:[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "ref": "Walking in the open air, even if it's for 10 minutes a day.",
+          "pred": "He walks in the wind even in 10 degrees.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_azz_to_es": {
+      "n": 150,
+      "chrfpp": 30.13,
+      "chrfpp_inali": 30.13,
+      "bleu": 8.71,
+      "samples": [
+        {
+          "src": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "\"Los tamalitos de frijol se cambian mucho de un lugar a otro.\"[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "En el norte, también se dice que se hincha con carne.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "Xikijkuilo nikan in tanemililmej teyin ika tikinchiuas in amo kualimej ejekamej:[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "Camina en el aire aunque hace 10 minutos hace sol.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_en_to_azz": {
+      "n": 150,
+      "chrfpp": 23.85,
+      "chrfpp_inali": 25.01,
+      "bleu": 1.93,
+      "samples": [
+        {
+          "src": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "ref": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "pred": "In tamal de dolma semi tataman mochiua itech sejse país.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "In Egypt usually it's stuffed with rice and veggies.",
+          "ref": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "pred": "Egipto, yehwa n' ika se: kichihchi:wa, se: kima:pa:tska wa:n se: kima:pa:tska wa:n se: kima:pa:tska.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "In the levant they stuff it with meat as well.",
+          "ref": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "pred": "Kampa tatekochi no kikixtiliaj nakat.[Nahuatl | variant: nhw | orthography: traditional]"
+        },
+        {
+          "src": "Ways to get rid of negative energy.",
+          "ref": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "pred": "Keniuj tikixpoloskej in amo kuali chikaualis.[Nahuatl | variant: nhg | orthography: traditional]"
+        },
+        {
+          "src": "Walking in the open air, even if it's for 10 minutes a day.",
+          "ref": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "pred": "Nemini ika kuali ejekat, maski sayoj maj moajsi majtakti minutos itech tonal.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_en_to_nhe": {
+      "n": 150,
+      "chrfpp": 20.35,
+      "chrfpp_inali": 25.01,
+      "bleu": 0.93,
+      "samples": [
+        {
+          "src": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "ref": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "pred": "In tlaxcalyoyomitl tlen quipiya inin tlaixcopincayotl tlen dolma eltoc tlahuel tlatlamantli ipan ce tlali huan ceyoc.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "In Egypt usually it's stuffed with rice and veggies.",
+          "ref": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "pred": "Egipto san tlen quipiya quicahua ica arroz huan xochihcualli.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "In the levant they stuff it with meat as well.",
+          "ref": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "pred": "Ipan nopa tlatzintla nojkia kichiuaj ika nakatl.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ways to get rid of negative energy.",
+          "ref": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "pred": "Tlen hueli tijchihuase para ayoc tijpiyasej tlen amo cuali.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Walking in the open air, even if it's for 10 minutes a day.",
+          "ref": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "pred": "Nemiti ipan ajacatl, maske san para 10 minutos se tonal.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_en_to_nlv": {
+      "n": 150,
+      "chrfpp": 23.26,
+      "chrfpp_inali": 25.3,
+      "bleu": 1.03,
+      "samples": [
+        {
+          "src": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "ref": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "pred": "In tlakwalistli \"dolma\" miak tlamantli kipia itech se altepetl.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "In Egypt usually it's stuffed with rice and veggies.",
+          "ref": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "pred": "Egipto, san tlen kitlalilia arroz iwan xiwitl.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "In the levant they stuff it with meat as well.",
+          "ref": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "pred": "Itech in tlatlampa noihki kitlaliah nacatl.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ways to get rid of negative energy.",
+          "ref": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "pred": "Tlenon kichiuaskej para kixtiskej tlen amo kuali[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Walking in the open air, even if it's for 10 minutes a day.",
+          "ref": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "pred": "Nejnemiskeh kampa tlapowih, maski san majtlaktli minutos se tonalli.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_es_to_azz": {
+      "n": 150,
+      "chrfpp": 26.5,
+      "chrfpp_inali": 27.72,
+      "bleu": 2.15,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "pred": "In mahshi \"dolma\" tataman kemej mochiwa itech tataman altepemej.[Nahuatl | variant: nhw | orthography: traditional]"
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "pred": "Egipto, ika arroz wan xiwit.[Nahuatl | variant: nhg | orthography: traditional]"
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "pred": "Ne wey puyek at, no kitaliliah nakat.[Nahuatl | variant: nhg | orthography: traditional]"
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "pred": "Keniuj tikyekchiuaskej in tekit tein tikchiuaj ika in chiualis[Nahuatl | variant: nhw | orthography: traditional]"
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "pred": "Xinehnemi kampa yeski kemej majtakti minutos mojmostaj.[Nahuatl | variant: nhg | orthography: traditional]"
+        }
+      ]
+    },
+    "bouquet_dev_es_to_nhe": {
+      "n": 150,
+      "chrfpp": 22.44,
+      "chrfpp_inali": 28.58,
+      "bleu": 0.95,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "pred": "Inin tlaxcalli tlen mahshi \"dolma\" tlahuel tlatlamantli eltoc pan ce tlali huan pan ceyoc.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "pred": "Egipto, tlen quicualtlaliah ica arroz huan xihuitl.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "pred": "Ipan tlaltepactli, noihqui quicualtlalia ica nacatl.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "pred": "[Nahuatl | variant: nhw | orthography: traditional]"
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "pred": "Xinehnemi caltenno achiyoc queja 10 minutos mojmostla.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_es_to_nlv": {
+      "n": 150,
+      "chrfpp": 26.42,
+      "chrfpp_inali": 28.2,
+      "bleu": 1.52,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "pred": "In mahshi \"dolma\" tlakualistli tlatlamantli.[Nahuatl | variant: nlv | orthography: inali | domain: conversational]"
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "pred": "Egipto, kuali se kitemitia ika arroz iuan xoxouik xonakatl.[Nahuatl | variant: nlv | orthography: inali | domain: conversational]"
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "pred": "Ipan tlakpak, noijki kixexelouaj ika nakatl.[Nahuatl | variant: nlv | orthography: inali | domain: conversational]"
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "pred": "1. Xikchiwakan se tlatemolistli itech internet. 2. Xikchiwakan se tlatemolistli itech amochmeh. 3. Xikintlahtlanikan amochmeh. 4. Xikintlahtlanikan amochpialoyan. 5. Xikintlahtlanikan amochpialoyan. 6. Xikintlahtlanikan amochpialoyan. 7. Xikintlahtlanikan amochpialoyan. 8. Xikintlahtlanikan amochpialoyan. 9. Xikintlahtlanikan amochpialoyan. 10. X"
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "pred": "Xinehnemi kampa kualli ika achiyok 10 minutos mojmostla.[Nahuatl | variant: nlv | orthography: inali | domain: conversational]"
+        }
+      ]
+    },
+    "bouquet_dev_nhe_to_en": {
+      "n": 150,
+      "chrfpp": 24.15,
+      "chrfpp_inali": 24.15,
+      "bleu": 4.78,
+      "samples": [
+        {
+          "src": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "ref": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "pred": "How to make this dish Dolma varies from region to region.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "ref": "In Egypt usually it's stuffed with rice and veggies.",
+          "pred": "Where in Egypt, in the interior of the earth, they place the jars and the water jars.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "ref": "In the levant they stuff it with meat as well.",
+          "pred": "In Levantino noihki ihtik kintlaliah nakatl.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "ref": "Ways to get rid of negative energy.",
+          "pred": "Please enter a valid reason:[Nahuatl | variant: nhw | orthography: traditional]"
+        },
+        {
+          "src": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "ref": "Walking in the open air, even if it's for 10 minutes a day.",
+          "pred": "Tikpias 10 minutos para tikisas kanpa axtleno onka.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_nhe_to_es": {
+      "n": 150,
+      "chrfpp": 26.15,
+      "chrfpp_inali": 26.15,
+      "bleu": 6.58,
+      "samples": [
+        {
+          "src": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "Inin tlakwalli welis mochiwas ika miak tlatlamantli tlakilotl, xonakatl, xitomatl, chilchotl, wan okseki tlatlamantli chileh.[Nahuatl | variant: nhw | orthography: traditional]"
+        },
+        {
+          "src": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "En Egipto, en el interior de la tierra, ponen jarras y ollas de barro.[Nahuatl | variant: nhw | orthography: traditional]"
+        },
+        {
+          "src": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "En el norte, también dentro, ponen carne.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "El error se produjo al intentar descargar el archivo:[Nahuatl | variant: nhw | orthography: traditional]"
+        },
+        {
+          "src": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_nlv_to_en": {
+      "n": 150,
+      "chrfpp": 27.42,
+      "chrfpp_inali": 27.42,
+      "bleu": 5.86,
+      "samples": [
+        {
+          "src": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "ref": "Mahshi \"dolma\" recipe varies a lot from one country to another.",
+          "pred": "Dolma recipes vary greatly from region to region.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "ref": "In Egypt usually it's stuffed with rice and veggies.",
+          "pred": "There, in Egypt, sometimes they add rice and beans.[Nahuatl | variant: nhg | orthography: traditional]"
+        },
+        {
+          "src": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "ref": "In the levant they stuff it with meat as well.",
+          "pred": "In Levantino noihki kitemitiah ika nakatl.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "ref": "Ways to get rid of negative energy.",
+          "pred": "How to remove the evil eye:[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "ref": "Walking in the open air, even if it's for 10 minutes a day.",
+          "pred": "Walk in the park for at least 10 minutes every day.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    },
+    "bouquet_dev_nlv_to_es": {
+      "n": 150,
+      "chrfpp": 29.9,
+      "chrfpp_inali": 29.9,
+      "bleu": 7.04,
+      "samples": [
+        {
+          "src": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "Receta para hacer \"dumplings\" de frijolitos en salsa de chile.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "Allí en Egipto, a veces le ponen arroz y fruta.[Nahuatl | variant: nhn | orthography: mixed | domain: conversational]"
+        },
+        {
+          "src": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "En el Levante también lo llenan con carne.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        },
+        {
+          "src": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "Tlen ika se kichipawas in ehekachikawalistli:[Nahuatl | variant: nhg | orthography: traditional]"
+        },
+        {
+          "src": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "Caminas por la casa como diez minutos todos los días.[Nahuatl | variant: nhe | orthography: ack | domain: dictionary]"
+        }
+      ]
+    }
+  },
+  "model": "/root/work/checkpoints/exp002v2_stage1_anchored_adamw",
+  "split": "dev",
+  "max_samples": 150
+}

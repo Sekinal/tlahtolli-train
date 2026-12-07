@@ -11,11 +11,11 @@ import argparse
 import json
 from pathlib import Path
 
-import torch
-from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
-
 
 def main() -> None:
+    import torch
+    from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+
     parser = argparse.ArgumentParser(description="Weighted bf16 model souping for Qwen3.5")
     parser.add_argument("--models", nargs="+", required=True, help="Paths to >=2 HF checkpoints")
     parser.add_argument("--weights", nargs="+", type=float, default=None, help="Optional weights")
