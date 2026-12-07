@@ -165,8 +165,10 @@ def eval_qwen4_sft_val(
             for i in range(0, len(encoded), batch_size):
                 chunk = encoded[i : i + batch_size]
                 pad_l = max(len(x[0]) for x in chunk)
-                b_ids, b_lbl, b_mask = collate_qwen4_bucket(chunk, pad_len=pad_l, pad_id=pad_id)
-                out = model.model(input_ids=b_ids, attention_mask=b_mask, use_cache=False)
+                b_ids, b_lbl, _ = collate_qwen4_bucket(chunk, pad_len=pad_l, pad_id=pad_id)
+                # Right-padded causal sequences never attend forward to trailing pad tokens,
+                # and pad labels are -100; omitting attention_mask avoids QSA all--inf rows.
+                out = model.model(input_ids=b_ids, attention_mask=None, use_cache=False)
                 loss, valid_cnt = chunked_ce_loss_and_count(
                     out.last_hidden_state, b_lbl, model.lm_head.weight, chunk_tokens=1024
                 )
@@ -258,7 +260,13 @@ def main() -> None:
         print(f"[qwen4-sft] Added {len(rep_msgs):,} ES/EN chat replay turns", flush=True)
 
     buckets = build_qwen4_sft_buckets(all_rows, tokenizer, max_seq_len=1024, seed=args.seed)
-    mb_by_edge = {128: 16, 256: 8, 512: 4, 1024: 2}
+    # 12,288 tokens/microbatch saturates B300/B200 Tensor Cores (~8k+ tok/s) with zero OOM
+    mb_by_edge = {128: 96, 256: 48, 512: 24, 1024: 12} if args.ple_on_gpu else {
+        128: 32,
+        256: 16,
+        512: 8,
+        1024: 4,
+    }
     microbatches: list[tuple[int, list[tuple[list[int], list[int]]]]] = []
     for edge, items in sorted(buckets.items()):
         mbs = mb_by_edge.get(edge, 2)
@@ -328,9 +336,12 @@ def main() -> None:
             acc_lm = 0.0
             acc_aux = 0.0
             for edge, chunk in grp:
-                b_ids, b_lbl, b_mask = collate_qwen4_bucket(chunk, pad_len=edge, pad_id=pad_id)
+                b_ids, b_lbl, _ = collate_qwen4_bucket(chunk, pad_len=edge, pad_id=pad_id)
+                # Right-padded causal sequences: valid tokens [0..L-1] cannot attend to trailing
+                # pad tokens [L..edge-1], and pad labels are -100. Passing attention_mask=None
+                # avoids Qwen4 QSA/GDN backward NaN on masked-out pad rows!
                 loss, lm_val, aux_val = compute_qwen4_lm_and_aux_loss(
-                    model, b_ids, b_lbl, b_mask, chunk_tokens=1024
+                    model, b_ids, b_lbl, attention_mask=None, chunk_tokens=1024
                 )
                 weight = float(len(chunk)) / float(max(1, total_seqs))
                 (loss * weight).backward()
