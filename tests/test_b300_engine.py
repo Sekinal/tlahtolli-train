@@ -86,6 +86,13 @@ def test_fp32_master_optimizer_eliminates_bf16_sub_ulp_underflow() -> None:
     assert float(raw_mod.weight.float().mean().item()) == pytest.approx(1.0)
     assert float(master_mod.weight.float().mean().item()) < 0.995
 
+    # Non-finite gradient must skip opt.step() without corrupting weights!
+    before = master_mod.weight.detach().clone()
+    master_mod.weight.grad = torch.full_like(master_mod.weight, float("nan"))
+    gn = opt_fp32.step(max_grad_norm=1.0)
+    assert not torch.isfinite(torch.tensor(gn))
+    assert torch.equal(master_mod.weight, before)
+
 
 @pytest.mark.torch
 def test_save_clean_bf16_checkpoint_preserves_tied_fp32_and_use_cache(tmp_path: Path) -> None:

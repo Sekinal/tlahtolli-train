@@ -21,6 +21,12 @@ def test_is_clean_mt_pair_accepts_valid_and_rejects_dirty() -> None:
     good_u = "Traduce del español al náhuatl (variante: nlv).\nBuenos días amigo mío."
     good_a = "Kwalli tonalli noikniw."
     assert is_clean_mt_pair(good_u, good_a, "mt_gold_to_nah")
+    # Valid Mexican-orthography Nahuatl interrogatives with `¿` must be kept!
+    assert is_clean_mt_pair(
+        "Traduce del español al náhuatl (nhe).\n¿Dónde está el mercado?",
+        "¿Kanin itstok tiankistli?",
+        "mt_gold_to_nah",
+    )
 
     # Reject Spanish contamination inside *_to_nah target
     bad_es_a = "El objetivo de la casa es para todos los niños con comida"
@@ -57,3 +63,17 @@ def test_detect_mt_direction_and_harmonize_matches_eval_chrf() -> None:
         {"src": "Good morning.", "src_lang": "en", "tgt_lang": "nah", "variant": "nhe"}
     )
     assert harm_en_nah == expected_en
+
+    # Ambiguous "Translate the following text into Nahuatl" (may be FR/LA) must NOT become English!
+    ambig = "Translate the following text into Nahuatl.\nTout est vérité."
+    assert harmonize_eval_prompt(ambig, "mt_gold_to_nah", "nci") == ambig
+
+    # Explicit INALI dual-view prompt carries orthography tag to avoid target collision
+    dv = harmonize_eval_prompt(
+        "Traduce del español al náhuatl (variante: nhe, ortografía: sep).\nBuenos días.",
+        "mt_gold_to_nah",
+        "nhe",
+        explicit_orth="inali",
+    )
+    assert "ortografía: inali" in dv
+    assert dv != expected

@@ -24,6 +24,8 @@ def test_to_inali_preserves_all_caps_ch_and_converts_colonial_qu() -> None:
     assert to_inali("cualli tonalli") == "kwalli tonalli"
     assert to_inali("huēyi tlācatl") == "weyi tlakatl"
     assert to_inali("tlajtolli") == "tlahtolli"
+    assert to_inali("yejuantin") == "yehwantin"
+    assert to_inali("tlājtōlli", keep_macrons=True) == "tlāhtōlli"
     assert to_inali("tlahtolli") == to_inali(to_inali("tlahtolli"))
 
 
@@ -43,6 +45,8 @@ def test_convert_orthography_and_dedup_key() -> None:
 
     keys = {dedup_key(w) for w in ("cualli", "qualli", "kwalli", "kwali", "kuali")}
     assert len(keys) == 1
+    assert dedup_key("náhuatl") == dedup_key("nahuatl")
+    assert dedup_key("xóchitl") == dedup_key("xochitl")
     assert to_inali_norm("Cualli Tlāhtōlli!") == "kwalli tlahtolli!"
 
 

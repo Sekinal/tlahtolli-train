@@ -507,6 +507,7 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--polish-epochs", type=float, default=0.25)
+    parser.add_argument("--polish-lr-ratio", type=float, default=0.20)
     parser.add_argument("--max-steps", type=int, default=-1)
     parser.add_argument("--replay-token-ratio", type=float, default=0.10)
     parser.add_argument("--loss-type", choices=["dft", "dft_smooth", "ce"], default="ce")
@@ -542,17 +543,25 @@ def main() -> None:
         f"opt={args.optimizer} | prec={args.precision} | fp32_master={args.fp32_master_weights}",
         flush=True,
     )
+    max_seq_len = min(args.max_seq_length, _BUCKETS[-1][0])
+    if max_seq_len != args.max_seq_length:
+        print(
+            f"[frontier_sft_v3] Capping max_seq_length {args.max_seq_length} -> {max_seq_len} "
+            "to match compiled bucket ceiling (prevents silent EOS truncation).",
+            flush=True,
+        )
+
     tokenizer = AutoTokenizer.from_pretrained(args.stage1_model)
     pad_id_raw = tokenizer.pad_token_id
     if pad_id_raw is None:
         pad_id_raw = tokenizer.eos_token_id
-    pad_id = int(pad_id_raw)
+    pad_id = int(pad_id_raw) if pad_id_raw is not None else 0
 
     train_msgs: list[list[dict[str, str]]] = pl.read_parquet(str(args.train_parquet))[
         "messages"
     ].to_list()
     nah_examples, nah_asst_toks = tokenize_sft_examples(
-        train_msgs, tokenizer, max_seq_len=args.max_seq_length
+        train_msgs, tokenizer, max_seq_len=max_seq_len
     )
     print(
         f"[frontier_sft_v3] Nahuatl SFT: {len(nah_examples):,} turns "
@@ -565,9 +574,7 @@ def main() -> None:
             nah_asst_toks * (args.replay_token_ratio / (1.0 - args.replay_token_ratio))
         )
         rep_msgs = load_token_budgeted_chat_replay(target_rep_toks, tokenizer, seed=args.seed)
-        rep_examples, rep_toks = tokenize_sft_examples(
-            rep_msgs, tokenizer, max_seq_len=args.max_seq_length
-        )
+        rep_examples, rep_toks = tokenize_sft_examples(rep_msgs, tokenizer, max_seq_len=max_seq_len)
         all_examples = nah_examples + rep_examples
         print(
             f"[frontier_sft_v3] Combined SFT: {len(all_examples):,} turns | "
@@ -585,7 +592,7 @@ def main() -> None:
         val_by_bkt_msgs.setdefault(bkt, []).append(row["messages"])
     val_buckets: dict[str, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]] = {}
     for bkt, msgs_list in sorted(val_by_bkt_msgs.items()):
-        vex, _ = tokenize_sft_examples(msgs_list, tokenizer, max_seq_len=args.max_seq_length)
+        vex, _ = tokenize_sft_examples(msgs_list, tokenizer, max_seq_len=max_seq_len)
         if vex:
             # Eager eval uses exact chunk sizes (no dummy rows needed!)
             val_buckets[bkt] = build_bucketed_batches(
@@ -606,10 +613,14 @@ def main() -> None:
     polish_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
     if args.polish_parquet is not None and args.polish_parquet.exists() and args.polish_epochs > 0:
         p_msgs = pl.read_parquet(str(args.polish_parquet))["messages"].to_list()
-        p_ex, _ = tokenize_sft_examples(p_msgs, tokenizer, max_seq_len=args.max_seq_length)
+        p_ex, _ = tokenize_sft_examples(p_msgs, tokenizer, max_seq_len=max_seq_len)
         polish_batches = _repeat_batches_for_epochs(
             p_ex, pad_id, epochs=args.polish_epochs, bs_scale=args.bs_scale, seed=args.seed + 7
         )
+        # Align Phase-2A to an exact grad_accum boundary so Phase-2A and Phase-2B never mix!
+        trimmed = (len(main_batches) // args.grad_accum) * args.grad_accum
+        if trimmed > 0:
+            main_batches = main_batches[:trimmed]
         print(
             f"[frontier_sft_v3] Phase-2B Gold Polish: {len(polish_batches):,} microbatches "
             f"({args.polish_epochs:.2f} ep)",
@@ -617,9 +628,14 @@ def main() -> None:
         )
 
     all_microbatches = main_batches + polish_batches
-    natural_steps = max(1, len(all_microbatches) // args.grad_accum)
+    if len(all_microbatches) < args.grad_accum:
+        raise ValueError(
+            f"Too few microbatches ({len(all_microbatches)}) for grad_accum={args.grad_accum}"
+        )
+    natural_steps = len(all_microbatches) // args.grad_accum
     total_steps = min(natural_steps, args.max_steps) if args.max_steps > 0 else natural_steps
     polish_start_step = len(main_batches) // args.grad_accum
+    polish_steps = max(0, total_steps - polish_start_step) if polish_batches else 0
 
     model = Qwen3_5ForConditionalGeneration.from_pretrained(
         args.stage1_model,
@@ -667,24 +683,43 @@ def main() -> None:
     toks_win = 0
     loss_win = 0.0
     steps_win = 0
+    steps_time_win = 0
 
     for step in range(1, total_steps + 1):
-        mult = lr_schedule_multiplier(
-            step - 1, total_steps, schedule="cosine", warmup_frac=0.05, min_ratio=0.05
-        )
+        # Two-stage cosine: Phase-2A decays 1.0 -> polish_lr_ratio (0.20);
+        # Phase-2B decays polish_lr_ratio (0.20) -> 0.02 so gold polish has healthy LR budget!
+        if polish_steps > 0 and step > polish_start_step:
+            prog = min(1.0, (step - 1 - polish_start_step) / max(1, polish_steps))
+            p_min = 0.02
+            mult = p_min + (args.polish_lr_ratio - p_min) * 0.5 * (1.0 + math.cos(math.pi * prog))
+        else:
+            p2a_total = polish_start_step if polish_steps > 0 else total_steps
+            p2a_min = args.polish_lr_ratio if polish_steps > 0 else 0.05
+            mult = lr_schedule_multiplier(
+                step - 1, max(1, p2a_total), schedule="cosine", warmup_frac=0.05, min_ratio=p2a_min
+            )
         opt_wrap.set_lr_multiplier(mult)
         opt_wrap.zero_grad()
 
-        # Sequence-count-weighted gradient accumulation across variable-BS buckets (fixes C3!)
+        # Exact unit-weighted gradient accumulation across variable-BS buckets:
+        # valid sequences when sample_balanced=True, active supervised tokens when False!
         step_mbs = [
             all_microbatches[(step - 1) * args.grad_accum + g] for g in range(args.grad_accum)
         ]
-        tot_step_seqs = max(1, sum(mb[3] for mb in step_mbs))
+        if args.sample_balanced:
+            mb_units = [
+                int(((mb[1][:, 1:] != -100).sum(dim=1) > 0).sum().item()) for mb in step_mbs
+            ]
+        else:
+            mb_units = [int((mb[1][:, 1:] != -100).sum().item()) for mb in step_mbs]
+        tot_step_units = max(1, sum(mb_units))
 
         step_loss = 0.0
-        for x, y, m, n_real in step_mbs:
+        for (x, y, m, n_real), unit in zip(step_mbs, mb_units, strict=True):
+            if unit <= 0:
+                continue
             toks_win += int(m[:n_real].sum().item())
-            mb_weight = float(n_real) / float(tot_step_seqs)
+            mb_weight = float(unit) / float(tot_step_units)
             x_g = x.to("cuda", non_blocking=True)
             y_g = y.to("cuda", non_blocking=True)
             m_g = m.to("cuda", non_blocking=True)
@@ -706,11 +741,13 @@ def main() -> None:
 
         loss_win += step_loss
         steps_win += 1
+        steps_time_win += 1
 
         if step == 5:
             torch.cuda.synchronize()
             t_win = time.perf_counter()
             toks_win = 0
+            steps_time_win = 0
 
         if step % args.log_steps == 0 or step == total_steps:
             torch.cuda.synchronize()
@@ -718,8 +755,8 @@ def main() -> None:
             dt = max(1e-6, now - t_win)
             tok_s = toks_win / dt if toks_win > 0 else 0.0
             avg_l = loss_win / max(1, steps_win)
-            phase = "POLISH" if step > polish_start_step else "MAIN"
-            eta_m = ((total_steps - step) * (dt / max(1, steps_win))) / 60.0
+            phase = "POLISH" if (polish_steps > 0 and step > polish_start_step) else "MAIN"
+            eta_m = ((total_steps - step) * (dt / max(1, steps_time_win))) / 60.0
             print(
                 f"step {step:4d}/{total_steps} [{phase}] | loss={avg_l:.4f} | gn={gn:.2f} | "
                 f"lr={args.lr * mult:.2e} | {tok_s:6,.0f} real tok/s | ETA={eta_m:.1f}m",
@@ -729,10 +766,11 @@ def main() -> None:
             toks_win = 0
             loss_win = 0.0
             steps_win = 0
+            steps_time_win = 0
 
         did_pause = False
         # Save Phase-2A end checkpoint before Phase-2B polish starts (for clean A/B comparison!)
-        if polish_batches and step == polish_start_step and step < total_steps:
+        if polish_steps > 0 and step == polish_start_step and step < total_steps:
             s2a_dir = args.output_dir / "stage2a_end"
             if neft_handle is not None:
                 neft_handle.remove()
@@ -741,7 +779,11 @@ def main() -> None:
             print(f"[frontier_sft_v3] Saved Phase-2A end checkpoint -> {s2a_dir}", flush=True)
             did_pause = True
 
-        if step % args.eval_steps == 0 or step == total_steps:
+        if (
+            step % args.eval_steps == 0
+            or step == total_steps
+            or (polish_steps > 0 and step == polish_start_step)
+        ):
             vm = eval_sft_val_buckets(model, val_buckets)
             sel_v = vm[sel_key]
             val_hist.append({"step": step, **vm})
@@ -767,6 +809,7 @@ def main() -> None:
             torch.cuda.synchronize()
             t_win = time.perf_counter()
             toks_win = 0
+            steps_time_win = 0
 
     if neft_handle is not None:
         neft_handle.remove()

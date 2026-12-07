@@ -129,7 +129,7 @@ def inali_to_sep(text: str) -> str:
 def sep_to_inali(text: str) -> str:
     """Convert canonical SEP text to INALI by mapping post-vocalic saltillo `j` -> `h`."""
     return re.sub(
-        r"(?<=[aeioAEIOāēīōĀĒĪŌ])([jJ])(?=[bcdfghklmnpqrstvwxyzBCDFGHKLMNPQRSTVWXYZ]|\b)",
+        r"(?<=[aeioAEIOāēīōĀĒĪŌ])([jJ])(?=[bcdfghklmnpqrstvwxyzBCDFGHKLMNPQRSTVWXYZ]|u[aeioAEIO]|\b)",
         lambda m: "H" if m.group(1) == "J" else "h",
         text,
     )
@@ -163,11 +163,19 @@ def _traditional_word_to_inali(word: str, *, keep_macrons: bool = False) -> str:
 
     # Normalize Unicode saltillo glyphs and word-internal apostrophe saltillos to `h`.
     word = _SALTILLO_GLYPHS_RE.sub("h", word)
-    word = re.sub(r"(?<=[aeioAEIO])'(?=[a-zA-Z]|$)", "h", word)
+    word = re.sub(r"(?<=[aeioAEIOāēīōĀĒĪŌ])'(?=[a-zA-Z]|$)", "h", word)
 
-    # Convert SEP post-vocalic saltillo `j` -> `h`.
+    # Convert SEP post-vocalic saltillo `j` before glide `u`+V (e.g. `yejuantin` -> `yehwantin`)
+    # directly so the subsequent Traditional `hu`+V -> `w` rule never eats the saltillo `h`!
     word = re.sub(
-        r"(?<=[aeioAEIO])([jJ])(?=[bcdfghklmnpqrstvwxyzBCDFGHKLMNPQRSTVWXYZ]|$)",
+        r"(?<=[aeioAEIOāēīōĀĒĪŌ])([jJ])([uU])(?=[aeioAEIOāēīōĀĒĪŌ])",
+        lambda m: _match_case(m.group(1), "h") + _match_case(m.group(2), "w"),
+        word,
+    )
+
+    # Convert remaining SEP post-vocalic saltillo `j` -> `h`.
+    word = re.sub(
+        r"(?<=[aeioAEIOāēīōĀĒĪŌ])([jJ])(?=[bcdfghklmnpqrstvwxyzBCDFGHKLMNPQRSTVWXYZ]|$)",
         lambda m: _match_case(m.group(1), "h"),
         word,
     )
@@ -260,11 +268,15 @@ def to_inali_norm(text: str) -> str:
 def dedup_key(text: str) -> str:
     """Return a cross-orthography canonical skeleton for exact/near deduplication.
 
-    Folds case, punctuation, macrons, orthography (ACK/SEP/INALI), `ku+V`~`kw+V`,
-    `u+V`~`w+V`, and geminate `ll`~`l` so spelling variants like `cualli`, `kwalli`,
-    `kwali`, and `kuali` map to the same deduplication key.
+    Folds case, accents/diacritics, punctuation, macrons, orthography (ACK/SEP/INALI),
+    `ku+V`~`kw+V`, `u+V`~`w+V`, and geminate `ll`~`l` so spelling variants like `cualli`,
+    `kwalli`, `kwali`, `kuali`, `náhuatl`, and `nahuatl` collide cleanly.
     """
     inali = to_inali(text, keep_macrons=False).lower()
+    # Strip combining diacritics (e.g. á->a, ó->o, ñ->n) before non-ASCII removal
+    inali = "".join(
+        ch for ch in unicodedata.normalize("NFKD", inali) if unicodedata.category(ch) != "Mn"
+    )
     # Fold SEP `ku`+vowel / `u`+vowel glides and dialectal `ll`~`l` gemination
     inali = re.sub(r"ku(?=[aeio])", "kw", inali)
     inali = re.sub(r"(?<![k])u(?=[aeio])", "w", inali)

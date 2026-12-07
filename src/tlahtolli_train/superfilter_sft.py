@@ -120,6 +120,7 @@ _VARIANT_NAMES_ES = {
     "ppl": "pipil (náwat)",
     "ncl": "náhuatl de Michoacán",
     "nhg": "náhuatl de Tetelcingo",
+    "nhx": "náhuatl del Istmo-Mecayapan",
 }
 _VARIANT_NAMES_EN = {
     "nhe": "Eastern Huasteca Nahuatl",
@@ -134,6 +135,7 @@ _VARIANT_NAMES_EN = {
     "ppl": "Pipil (Nawat)",
     "ncl": "Michoacán Nahuatl",
     "nhg": "Tetelcingo Nahuatl",
+    "nhx": "Isthmus-Mecayapan Nahuatl",
 }
 
 
@@ -192,13 +194,21 @@ def is_clean_mt_pair(user_txt: str, asst_txt: str, task: str) -> bool:
         ratio = tw / sw
         if sw >= 4 and (ratio < 0.22 or ratio > 4.5):
             return False
-        if task.endswith("_to_nah") and (_has_excess_es_en_stopwords(asst_txt) or "¿" in asst_txt):
+        if task.endswith("_to_nah") and (
+            _has_excess_es_en_stopwords(asst_txt) or "common voice" in asst_txt.lower()
+        ):
             return False
     return True
 
 
-def harmonize_eval_prompt(user_txt: str, task: str, variant: str) -> str:
-    """Rewrite an MT prompt header into exact `eval_chrf.py` concise phrasing (decoupled orth)."""
+def harmonize_eval_prompt(
+    user_txt: str,
+    task: str,
+    variant: str,
+    *,
+    explicit_orth: str | None = None,
+) -> str:
+    """Rewrite an MT prompt header into concise `eval_chrf.py` phrasing (safe vs FR/LA)."""
     if "\n" not in user_txt:
         return user_txt
     header, body = user_txt.split("\n", 1)
@@ -207,20 +217,27 @@ def harmonize_eval_prompt(user_txt: str, task: str, variant: str) -> str:
         return user_txt
 
     hl = header.lower()
-    is_en = "english" in hl or "translate" in hl or "pivot_en" in task
+    is_en = "english" in hl or "pivot_en" in task
+    is_es = "español" in hl or "traduce" in hl
+    # Do NOT guess English on ambiguous "Translate the following text into Nahuatl" (may be FR/LA!)
+    if not is_en and not is_es:
+        return user_txt
+
     if task.endswith("_to_nah"):
         if is_en:
-            spec = (
-                f" ({_VARIANT_NAMES_EN[variant]} ({variant}))"
-                if variant in _VARIANT_NAMES_EN
-                else ""
-            )
+            parts: list[str] = []
+            if variant in _VARIANT_NAMES_EN:
+                parts.append(f"{_VARIANT_NAMES_EN[variant]} ({variant})")
+            if explicit_orth:
+                parts.append(f"{explicit_orth.upper()} orthography")
+            spec = f" ({', '.join(parts)})" if parts else ""
             return f"Translate from English to Nahuatl{spec}. Output only the translation.\n{src}"
-        spec = (
-            f" (variante: {_VARIANT_NAMES_ES[variant]} ({variant}))"
-            if variant in _VARIANT_NAMES_ES
-            else ""
-        )
+        parts_es: list[str] = []
+        if variant in _VARIANT_NAMES_ES:
+            parts_es.append(f"variante: {_VARIANT_NAMES_ES[variant]} ({variant})")
+        if explicit_orth:
+            parts_es.append(f"ortografía: {explicit_orth.lower()}")
+        spec = f" ({', '.join(parts_es)})" if parts_es else ""
         return f"Traduce del español al náhuatl{spec}. Responde solo con la traducción.\n{src}"
     if task.endswith("_from_nah"):
         if is_en:
@@ -529,10 +546,11 @@ def main() -> None:
                 n_harm += 1
 
     # Add ~25% NAH-only deterministic INALI dual-view on gold living-variant `to_nah` turns
-    # (zero synthetic Nahuatl; closes raw vs INALI orthography gap without raw duplicate clones!)
+    # Tagged explicitly with `ortografía: inali` / `INALI orthography` so zero prompt collisions!
     curated_out: list[dict[str, Any]] = list(curated)
+    dv_indices: set[int] = set()
     n_inali_dv = 0
-    for r in curated:
+    for idx, r in enumerate(curated):
         if (
             r["variant"] != "nci"
             and r["task"] in ("mt_gold_to_nah", "mt_pivot_en_to_nah")
@@ -544,62 +562,96 @@ def main() -> None:
                 continue
             inali_a = to_inali(orig_a)
             if inali_a != orig_a:
-                harm_u = harmonize_eval_prompt(orig_u, r["task"], r["variant"])
-                curated_out.append(
-                    {
-                        "messages": [
-                            {"role": "user", "content": harm_u},
-                            {"role": "assistant", "content": inali_a},
-                        ],
-                        "task": f"{r['task']}_inali_dv",
-                        "variant": r["variant"],
-                        "words": len(inali_a.split()),
-                        "cpt_nll": r["cpt_nll"],
-                    }
+                harm_u = harmonize_eval_prompt(
+                    orig_u, r["task"], r["variant"], explicit_orth="inali"
                 )
-                n_inali_dv += 1
+                if harm_u != orig_u:
+                    curated_out.append(
+                        {
+                            "messages": [
+                                {"role": "user", "content": harm_u},
+                                {"role": "assistant", "content": inali_a},
+                            ],
+                            "task": f"{r['task']}_inali_dv",
+                            "variant": r["variant"],
+                            "words": len(inali_a.split()),
+                            "cpt_nll": r["cpt_nll"],
+                        }
+                    )
+                    dv_indices.add(idx)
+                    n_inali_dv += 1
 
-    # Gently upsample sparse living variants (only 1x extra, excluding rows already dual-viewed)
+    # Deduplicate exact (user, assistant) pairs across curated_out (zero mix.py/harmonize clones)
+    seen_pairs: set[tuple[str, str]] = set()
+    deduped_curated: list[dict[str, Any]] = []
+    for r in curated_out:
+        key = (str(r["messages"][0]["content"]), str(r["messages"][1]["content"]))
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            deduped_curated.append(r)
+    n_dedup_curated = len(curated_out) - len(deduped_curated)
+
+    # Gently upsample sparse living variants (ONLY rows not already dual-viewed; use eval header)
     n_boost = 0
-    for r in curated:
+    for idx, r in enumerate(curated):
+        if idx in dv_indices:
+            continue
         if r["variant"] in _LIVING_BOOST_VARIANTS and r["task"] in (
             "mt_gold_to_nah",
             "mt_gold_from_nah",
             "mt_pivot_en_to_nah",
             "mt_pivot_en_from_nah",
         ):
-            if _is_non_es_en_header(str(r["messages"][0]["content"]).split("\n", 1)[0]):
+            orig_u = str(r["messages"][0]["content"])
+            if _is_non_es_en_header(orig_u.split("\n", 1)[0]):
                 continue
-            harm_u = harmonize_eval_prompt(
-                str(r["messages"][0]["content"]), r["task"], r["variant"]
-            )
-            curated_out.append(
+            harm_u = harmonize_eval_prompt(orig_u, r["task"], r["variant"])
+            key = (harm_u, str(r["messages"][1]["content"]))
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            deduped_curated.append(
                 {
                     **r,
                     "messages": [{"role": "user", "content": harm_u}, r["messages"][1]],
                 }
             )
             n_boost += 1
+    curated_out = deduped_curated
     rng.shuffle(curated_out)
 
-    # Phase-2B Ultra-Clean Living-Variant Secular MT Polish (ZERO religious tail_variant_mt,
-    # ZERO FR/LA, ZERO nci dominance, ZERO silver!)
-    polish: list[dict[str, Any]] = []
+    # Phase-2B Ultra-Clean Living-Variant Secular MT Polish:
+    # ZERO religious tail_variant_mt, ZERO FR/LA, ZERO nci, ZERO silver, ZERO exact duplicates,
+    # ZERO directional skew (raw gold living-variant ES/EN <-> NAH balanced 50/50!).
+    polish_to: list[dict[str, Any]] = []
+    polish_from: list[dict[str, Any]] = []
+    seen_polish: set[tuple[str, str]] = set()
     for r in curated_out:
         if r["variant"] == "nci":
             continue
-        if r["task"] not in (
+        task = r["task"]
+        if task not in (
             "mt_gold_to_nah",
             "mt_gold_from_nah",
             "mt_pivot_en_to_nah",
             "mt_pivot_en_from_nah",
-            "mt_gold_to_nah_inali_dv",
-            "mt_pivot_en_to_nah_inali_dv",
         ):
             continue
-        if _is_non_es_en_header(str(r["messages"][0]["content"]).split("\n", 1)[0]):
+        orig_u = str(r["messages"][0]["content"])
+        if _is_non_es_en_header(orig_u.split("\n", 1)[0]):
             continue
-        polish.append(r)
+        pkey = (orig_u, str(r["messages"][1]["content"]))
+        if pkey in seen_polish:
+            continue
+        seen_polish.add(pkey)
+        if task.endswith("_to_nah"):
+            polish_to.append(r)
+        else:
+            polish_from.append(r)
+    rng.shuffle(polish_to)
+    rng.shuffle(polish_from)
+    n_bal = min(len(polish_to), len(polish_from))
+    polish = polish_to[:n_bal] + polish_from[:n_bal]
     rng.shuffle(polish)
 
     args.output_curated.parent.mkdir(parents=True, exist_ok=True)
@@ -608,8 +660,9 @@ def main() -> None:
     pl.DataFrame(polish).write_parquet(str(args.output_polish))
     print(
         f"[superfilter] DONE in {time.time() - t0:.1f}s | curated={len(curated_out):,} "
-        f"(harmonized={n_harm:,}, inali_dv=+{n_inali_dv:,}, living_boost=+{n_boost:,}) "
-        f"-> {args.output_curated} | polish={len(polish):,} -> {args.output_polish}",
+        f"(harmonized={n_harm:,}, inali_dv=+{n_inali_dv:,}, living_boost=+{n_boost:,}, "
+        f"dedup_dropped={n_dedup_curated:,}) -> {args.output_curated} | "
+        f"polish={len(polish):,} ({n_bal:,} to_nah + {n_bal:,} from_nah) -> {args.output_polish}",
         flush=True,
     )
 

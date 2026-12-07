@@ -22,6 +22,7 @@ SFT_STEP_RE = re.compile(
     r"lr=([\deE.+-]+)\s+\|\s+([\d,]+)\s+real tok/s\s+\|\s+ETA=([\d.]+)m"
 )
 VAL_RE = re.compile(r"\[frontier_cpt\]\s+(?:Step-0 val|VAL step \d+):\s+(\{.*\})")
+SFT_PREVAL_RE = re.compile(r"\[frontier_sft_v3\]\s+Pre-SFT val=(\{[^}]+\})")
 SFT_VAL_RE = re.compile(r"\[frontier_sft_v3\]\s+VAL step (\d+):\s+val_sft=([\d.]+)")
 
 HTML = r"""<!DOCTYPE html>
@@ -161,7 +162,7 @@ async function poll() {
       ['B200 GPU', g.util != null ? `${g.util}% · ${g.power_w}W` : '—', g.mem_used_gib != null ? `${g.mem_used_gib} / ${g.mem_total_gib} GiB · ${g.temp_c}°C` : '—'],
     ].map(([l,v,s])=>`<div class="kpi"><div class="lbl">${l}</div><div class="val">${v}</div><div class="sub">${s}</div></div>`).join('');
 
-    const annealStep = st.find(x => x.phase === 'ANNEAL')?.step;
+    const annealStep = st.find(x => x.phase === 'ANNEAL' || x.phase === 'POLISH')?.step;
     const lossPts = st.map(x => ({x:x.step, y:x.loss}));
     drawChart('svgLoss', [
       {color:'#38bdf8', width:1.3, opacity:0.45, data:lossPts},
@@ -288,6 +289,12 @@ def parse_log(path: Path) -> dict[str, object]:
                 d = json.loads(mv.group(1))
                 d.setdefault("step", 0)
                 vals.append(d)
+            continue
+        mspv = SFT_PREVAL_RE.search(ln)
+        if mspv:
+            with contextlib.suppress(ValueError, TypeError):
+                d = json.loads(mspv.group(1))
+                vals.append({"step": 0, "nah_all_nll": float(d.get("secular_mt", d.get("all", 0)))})
             continue
         msv = SFT_VAL_RE.search(ln)
         if msv:

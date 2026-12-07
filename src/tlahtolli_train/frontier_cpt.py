@@ -126,7 +126,7 @@ def _is_clean_secular_parallel_doc(txt: str) -> bool:
     for ln in lines:
         if ln.startswith("NAH: "):
             nah = ln[5:].strip()
-            if "¿" in nah or "Common Voice" in nah:
+            if "Common Voice" in nah:
                 return False
             toks = re.findall(r"[A-Za-zÁÉÍÓÚáéíóúÑñ]+", nah.lower())
             if len(toks) >= 5:
@@ -402,11 +402,24 @@ def prepare_annealing_tokens(
                     docs.append((norm_txt, f"{var}::inali_bridge"))
                     n_bridges += 1
 
-    # 2. Rendered clean secular SFT/MT chat turns (GLM-4.5 / LFM2.5 mid-training bridge!)
+    # 2. Rendered clean secular SFT/MT chat turns (exclude mono_continuation, religious, silver)
     n_sft = 0
+    _clean_anneal_tasks = {
+        "mt_gold_to_nah",
+        "mt_gold_from_nah",
+        "lexical_qa",
+        "orthography_conv",
+        "mt_pivot_en_to_nah",
+        "mt_pivot_en_from_nah",
+    }
     if sft_parquet is not None and sft_parquet.exists():
         sdf = pl.read_parquet(str(sft_parquet))
+        if "task" in sdf.columns:
+            sdf = sdf.filter(pl.col("task").is_in(list(_clean_anneal_tasks)))
         for msgs in sdf["messages"].to_list():
+            hdr = str(msgs[0]["content"]).split("\n", 1)[0].lower() if msgs else ""
+            if any(tok in hdr for tok in ("francés", "frances", "french", "latín", "latin")):
+                continue
             rendered = tokenizer.apply_chat_template(
                 msgs, tokenize=False, add_generation_prompt=False, enable_thinking=False
             )
@@ -495,7 +508,13 @@ def _eval_nll_buckets_impl(
 
     model.eval()
     flce = LigerFusedLinearCrossEntropyLoss(ignore_index=-100)
-    eos = tokenizer.eos_token or "<|endoftext|>"
+    eos = (
+        "<|endoftext|>"
+        if _resolve_doc_sep_id(tokenizer) is not None
+        else (tokenizer.eos_token or "<|endoftext|>")
+    )
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
 
     vdf = pl.read_parquet(str(val_parquet))
     buckets: dict[str, list[str]] = {}
@@ -533,6 +552,7 @@ def _eval_nll_buckets_impl(
                     batch,
                     return_tensors="pt",
                     padding=True,
+                    pad_to_multiple_of=32,
                     truncation=True,
                     max_length=max_seq_length,
                 ).to("cuda")

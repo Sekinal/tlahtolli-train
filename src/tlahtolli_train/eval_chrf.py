@@ -111,6 +111,7 @@ def evaluate_suite(
                     padding=True,
                     truncation=True,
                     max_length=1024,
+                    add_special_tokens=False,
                 ).to("cuda")
                 in_len = enc["input_ids"].shape[1]
                 with torch.inference_mode():
@@ -206,6 +207,16 @@ def main() -> None:
         device_map="cuda",
     )
     model.config.use_cache = True
+    text_cfg = (
+        model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+    )
+    if hasattr(text_cfg, "use_cache"):
+        text_cfg.use_cache = True
+    if hasattr(model, "generation_config") and model.generation_config is not None:
+        model.generation_config.do_sample = False
+        model.generation_config.temperature = None
+        model.generation_config.top_p = None
+        model.generation_config.top_k = None
     patch_qwen35_frontier_kernels(
         model,
         precision="bf16",

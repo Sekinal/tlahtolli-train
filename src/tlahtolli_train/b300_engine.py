@@ -79,6 +79,8 @@ def is_mxfp8_candidate(mod: nn.Module, fqn: str, n_layers: int) -> bool:
         return False
     if idx == 0 or idx == n_layers - 1:
         return False
+    if mod.bias is not None:
+        return False
     if mod.in_features < 256 or mod.out_features < 256:
         return False
     return mod.in_features % 32 == 0 and mod.out_features % 32 == 0
@@ -274,6 +276,9 @@ class FP32MasterOptimizer:
         grad_norm = 0.0
         if active_masters:
             grad_norm = float(torch.nn.utils.clip_grad_norm_(active_masters, max_grad_norm).item())
+            if not math.isfinite(grad_norm):
+                self.zero_grad()
+                return grad_norm
 
         for opt in self.optimizers:
             opt.step()
@@ -281,21 +286,15 @@ class FP32MasterOptimizer:
         with torch.no_grad():
             for model_p, master_p in self.master_pairs:
                 if model_p is not master_p:
-                    # Handle TorchAO MXFP8 wrapper subclasses whose payload lives on ._data/.elem
-                    target = model_p.data
-                    if hasattr(target, "_data") and isinstance(target._data, torch.Tensor):
-                        target._data.copy_(master_p.data.to(dtype=target._data.dtype))
-                    elif hasattr(target, "elem") and isinstance(target.elem, torch.Tensor):
-                        target.elem.copy_(master_p.data.to(dtype=target.elem.dtype))
-                    else:
-                        target.copy_(master_p.data.to(dtype=target.dtype))
+                    raw_target = _unwrap_raw_payload(model_p, allow_dequantize=False)
+                    raw_target.copy_(master_p.data.to(dtype=raw_target.dtype))
                 model_p.grad = None
                 master_p.grad = None
 
         return grad_norm
 
 
-def _unwrap_raw_payload(tensor: torch.Tensor) -> torch.Tensor:
+def _unwrap_raw_payload(tensor: torch.Tensor, *, allow_dequantize: bool = True) -> torch.Tensor:
     """Return the underlying plain tensor payload of a TorchAO training tensor subclass."""
     import torch
 
@@ -308,14 +307,18 @@ def _unwrap_raw_payload(tensor: torch.Tensor) -> torch.Tensor:
         return t.elem
     if hasattr(t, "tensor_impl") and isinstance(t.tensor_impl, torch.Tensor):
         return t.tensor_impl
-    if hasattr(t, "dequantize"):
-        return t.dequantize()
     if hasattr(t, "__tensor_flatten__"):
         attr_names, _ = t.__tensor_flatten__()
         if len(attr_names) == 1:
             inner = getattr(t, attr_names[0])
             if isinstance(inner, torch.Tensor):
                 return inner
+    if allow_dequantize and hasattr(t, "dequantize"):
+        return t.dequantize()
+    # Direct torch.Tensor._make_subclass wrappers own real physical storage directly
+    # (unlike multi-tensor _make_wrapper_subclass whose outer untyped_storage().size() == 0).
+    if t.untyped_storage().size() > 0 or t.numel() == 0:
+        return t.as_subclass(torch.Tensor)
     raise TypeError(f"Unsupported tensor subclass {type(t)} with shape {tuple(t.shape)}")
 
 
@@ -493,9 +496,9 @@ def save_clean_bf16_checkpoint(
         sig = (
             raw_base.untyped_storage().data_ptr(),
             raw_base.storage_offset(),
-            tuple(v.shape),
-            tuple(v.stride()),
-            v.dtype,
+            tuple(raw_base.shape),
+            tuple(raw_base.stride()),
+            raw_base.dtype,
         )
         if sig not in seen_storage:
             seen_storage[sig] = _unwrap_to_plain_cpu(v)

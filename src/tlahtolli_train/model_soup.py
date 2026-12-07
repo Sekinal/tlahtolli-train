@@ -35,9 +35,14 @@ def main() -> None:
 
     print(f"[model_soup] Merging {n} checkpoints with weights={weights}...", flush=True)
     base_model = Qwen3_5ForConditionalGeneration.from_pretrained(
-        args.models[0], dtype=torch.bfloat16, device_map="cpu"
+        args.models[0], dtype="auto", device_map="cpu"
     )
     tokenizer = AutoTokenizer.from_pretrained(args.models[0])
+    is_tied = False
+    if hasattr(base_model, "lm_head") and hasattr(base_model.model, "language_model"):
+        lm_w = base_model.lm_head.weight
+        emb_w = base_model.model.language_model.embed_tokens.weight
+        is_tied = lm_w.untyped_storage().data_ptr() == emb_w.untyped_storage().data_ptr()
 
     base_sd = base_model.state_dict()
     orig_dtypes = {k: v.dtype for k, v in base_sd.items()}
@@ -54,9 +59,7 @@ def main() -> None:
 
     for path, w in zip(args.models[1:], weights[1:], strict=True):
         print(f"[model_soup] Accumulating {path} (w={w:.4f})...", flush=True)
-        m = Qwen3_5ForConditionalGeneration.from_pretrained(
-            path, dtype=torch.bfloat16, device_map="cpu"
-        )
+        m = Qwen3_5ForConditionalGeneration.from_pretrained(path, dtype="auto", device_map="cpu")
         sd = m.state_dict()
         if set(sd.keys()) != set(acc_sd.keys()):
             diff = set(acc_sd.keys()) ^ set(sd.keys())
@@ -81,7 +84,7 @@ def main() -> None:
         else base_model.config
     )
     if (
-        getattr(text_cfg, "tie_word_embeddings", False)
+        is_tied
         and "lm_head.weight" in final_sd
         and "model.language_model.embed_tokens.weight" in final_sd
     ):
