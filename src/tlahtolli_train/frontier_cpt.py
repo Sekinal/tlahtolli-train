@@ -38,7 +38,7 @@ from tlahtolli_train.b300_engine import (
     patch_qwen35_frontier_kernels,
     save_clean_bf16_checkpoint,
 )
-from tlahtolli_train.orthography import normalize_orthography
+from tlahtolli_train.orthography import to_inali
 
 
 def load_es_en_replay_standalone(target_words: int, seed: int = 3407) -> list[dict[str, Any]]:
@@ -257,7 +257,7 @@ def prepare_annealing_tokens(
             n_gold += 1
             # Deterministic INALI multi-view bridge (Kimi K2 zero-synthetic token utility!)
             if bkt == "secular_parallel_gold" and rng.random() < 0.25:
-                norm_txt = normalize_orthography(txt, "inali")
+                norm_txt = to_inali(txt)
                 if norm_txt != txt:
                     docs.append((norm_txt, f"{var}::inali_bridge"))
                     n_bridges += 1
