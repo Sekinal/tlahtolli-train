@@ -1,0 +1,14 @@
+{
+  "stage": "stage2_sft_lora",
+  "stage1_model": "/root/work/checkpoints/stage1_cpt_merged",
+  "lora_r": 32,
+  "lora_alpha": 64,
+  "lr": 6e-05,
+  "train_examples": 293646,
+  "val_examples": 1973,
+  "global_step": 1133,
+  "train_loss": 1.1342,
+  "pre_eval_loss": 0.0,
+  "post_eval_loss": 1.5806,
+  "elapsed_min": 63.35
+}

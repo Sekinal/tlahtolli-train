@@ -137,6 +137,9 @@ def main() -> None:
     parser.add_argument("--replay-ratio", type=float, default=0.18)
     parser.add_argument("--grad-ckpt", choices=["none", "true", "unsloth"], default="none")
     parser.add_argument("--optim", type=str, default="adamw_torch_fused")
+    parser.add_argument("--eval-steps", type=int, default=250)
+    parser.add_argument("--save-steps", type=int, default=500)
+    parser.add_argument("--skip-pre-val", action="store_true", default=False)
     parser.add_argument("--skip-merge", action="store_true", default=False)
     args = parser.parse_args()
 
@@ -229,7 +232,8 @@ def main() -> None:
             output_dir=str(args.output_dir),
             dataset_text_field="text",
             max_length=args.max_seq_length,
-            dataset_num_proc=4,
+            packing=True,
+            dataset_num_proc=8,
             per_device_train_batch_size=args.batch_size,
             per_device_eval_batch_size=8,
             gradient_accumulation_steps=args.grad_accum,
@@ -246,9 +250,9 @@ def main() -> None:
             dataloader_pin_memory=True,
             logging_steps=20,
             eval_strategy="steps",
-            eval_steps=250 if args.max_steps <= 0 else max(20, args.max_steps // 2),
+            eval_steps=args.eval_steps if args.max_steps <= 0 else max(20, args.max_steps // 2),
             save_strategy="steps",
-            save_steps=500 if args.max_steps <= 0 else max(50, args.max_steps),
+            save_steps=args.save_steps if args.max_steps <= 0 else max(50, args.max_steps),
             save_total_limit=2,
             load_best_model_at_end=True,
             metric_for_best_model="eval_loss",
@@ -264,9 +268,12 @@ def main() -> None:
         response_part=response_part,
     )
 
-    print("[stage2] Computing Pre-SFT eval_loss on val_sft...", flush=True)
-    pre_eval = trainer.evaluate()
-    print(f"[stage2] Pre-SFT eval: {pre_eval}", flush=True)
+    if args.skip_pre_val:
+        pre_eval: dict[str, Any] = {}
+    else:
+        print("[stage2] Computing Pre-SFT eval_loss on val_sft...", flush=True)
+        pre_eval = trainer.evaluate()
+        print(f"[stage2] Pre-SFT eval: {pre_eval}", flush=True)
 
     print("[stage2] Starting Stage-2 bf16 rsLoRA Secular Annealing SFT...", flush=True)
     stats = trainer.train()

@@ -1,0 +1,24 @@
+{
+  "stage": "stage1_cpt_lora",
+  "base_model": "unsloth/Qwen3.5-4B",
+  "lora_r": 64,
+  "lora_alpha": 128,
+  "lr": 0.00015,
+  "embed_lr": 2.5e-05,
+  "train_docs": 513565,
+  "val_docs": 2400,
+  "global_step": 1110,
+  "train_loss": 1.8378,
+  "pre_val": {},
+  "post_val": {
+    "lexical_morph_nll": 2.0256,
+    "lexical_morph_ppl": 7.58,
+    "religious_parallel_nll": 1.4108,
+    "religious_parallel_ppl": 4.1,
+    "secular_mono_nll": 2.1588,
+    "secular_mono_ppl": 8.66,
+    "secular_parallel_nll": 1.7712,
+    "secular_parallel_ppl": 5.88
+  },
+  "elapsed_min": 69.56
+}
