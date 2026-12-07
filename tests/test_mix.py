@@ -9,11 +9,15 @@ import polars as pl
 
 from tlahtolli_train.mix import (
     MixConfig,
+    build_backtrans_mono_sources,
     build_pivot_es_sources,
     build_stage1_cpt,
+    build_stage1b_secular_anneal,
     build_stage2_sft,
     build_stage3_rl_prompts,
     build_validation_splits,
+    clean_spoken_transcript,
+    extract_idiez_everyday_sentences,
     is_noisy_spoken_transcript,
     is_true_religious,
     is_ui_l10n_source,
@@ -283,3 +287,85 @@ def test_materialize_enforces_zero_leakage(tmp_path: Path) -> None:
     assert vstats["dev_after_train_leak_filter"] == 0
     assert val_cpt == []
     assert val_sft == []
+
+
+def test_mix_v3_bible_pdf_quarantine_and_spoken_rescue(tmp_path: Path) -> None:
+    # Bible-heavy FinePDFs/Fishfood are quarantined even without explicit 'Jesús'
+    assert is_true_religious("unknown", "hf_finepdfs_nhe", "15 Nopa telpocatl quiijtohua yejyectzi")
+    assert is_true_religious("unknown", "hf_fishfood_ngu", "Otlejcoquej ipan on barco")
+    # hf_finepdfs_ncx is genuinely secular modern civic/health text
+    assert not is_true_religious(
+        "unknown",
+        "hf_finepdfs_ncx",
+        "¡Xomomalhwi tlen COVID-19 kokolistli wan nohkiah masewalmeh!",
+    )
+
+    # Phonemic vowel-length colons and short morpheme brackets are cleaned cleanly
+    cleaned = clean_spoken_transcript("A:mo tikihtowah tikwi:kah [ni]koyo:ko, onkak nika:wí:n.")
+    assert cleaned == "Amo tikihtowah tikwikah nikoyoko, onkak nikawín."
+    assert not is_noisy_spoken_transcript(
+        {
+            "source": "openslr92_highland_puebla_azz_es",
+            "nah_text": cleaned,
+            "other_text": "No decimos que nos lo llevamos al doctor, aquí hay.",
+        }
+    )
+
+    # IDIEZ everyday sentence extraction strips dictionary boilerplate & colonial citations
+    idiez_raw = (
+        'ĀĀLTIĀ. tlach3. nimo. Macehualli eli motequilia xihuipahtli. '
+        '"Nopipi moaaltih ica xihuipahtli quemman cohuixihuiyaya pampa pehua quicuahcua." '
+        '"Acquiya [Mc. 2r] tlen amo cualli."'
+    )
+    extracted = extract_idiez_everyday_sentences(idiez_raw)
+    assert len(extracted) == 1
+    assert extracted[0].startswith("Nopipi moaaltih")
+
+    # End-to-end Stage-1B secular anneal + backtrans mono builder zero-leak check
+    rows = [
+        *_sample_rows(),
+        {
+            "record_id": "r_idiez",
+            "tier": "cpt_mono",
+            "src_lang": "nah",
+            "tgt_lang": None,
+            "src_text": idiez_raw,
+            "tgt_text": None,
+            "variant": "nhe",
+            "orthography": "ack",
+            "domain": "dictionary",
+            "source": "idiez_monolingual_dict_nhe",
+            "morph_gloss": None,
+        },
+        {
+            "record_id": "r_zongolica",
+            "tier": "cpt_mono",
+            "src_lang": "nah",
+            "tgt_lang": None,
+            "src_text": (
+                "Neh nikneki nimitstlahtlani:s ke:n se:kichi:was kohnixa:to:l. "
+                "Kwaltsi:n se:kichi:was ipan koma:lli."
+            ),
+            "tgt_text": None,
+            "variant": "nlv",
+            "orthography": "inali",
+            "domain": "conversational",
+            "source": "mdc_tequila_zongolica_nlv_trs",
+            "morph_gloss": None,
+        },
+    ]
+    pq_path = tmp_path / "train.parquet"
+    pl.DataFrame(rows).write_parquet(pq_path)
+    recs = load_and_dedup_split(pq_path)
+
+    cfg = MixConfig(stage1b_secular_anneal_words=500, backtrans_mono_sentences=50)
+    s1b, s1b_stats = build_stage1b_secular_anneal(recs, cfg)
+    assert len(s1b) > 0
+    assert s1b_stats["idiez_everyday_sentences"] == 1
+
+    holdout = {"nopipi moaaltih ica xihuipahtli quemman cohuixihuiyaya pampa pehua quicuahcua."}
+    bt, bt_stats = build_backtrans_mono_sources(recs, holdout, cfg)
+    assert bt_stats["total_sentences"] >= 1
+    # Holdout sentence must be excluded and vowel-length colons must already be cleaned
+    assert all("nopipi moaaltih" not in row["nah_text"].lower() for row in bt)
+    assert all(":" not in row["nah_text"] for row in bt if row["variant"] == "nlv")

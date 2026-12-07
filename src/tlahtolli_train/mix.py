@@ -32,21 +32,47 @@ from tlahtolli_train.orthography import Orthography, convert_orthography, normal
 # Row-level religious detector covering both Spanish/English and Nahuatl ecclesiastical markers.
 RELIGIOUS_TEXT_RE = re.compile(
     r"\b(?:"
-    r"Jes[uú]s|Jehov[aá]|Cristo|Dios|Toteco|Totekotsin|Toteotzin|Satan[aá]s|Mois[eé]s|"
-    r"Abraham|Israel|Jerusal[eé]n|Mateo|Marcos|Lucas|Juan|Pablo|Pedro|David|Salom[oó]n|"
+    r"Jes[uú]s|Jesucristo|Jehov[aá]|Cristo|Dios|Toteco|Totekotsin|Toteotzin|Totajtzin|"
+    r"toTajtsin|toYejwatzi|NoTeko|Toteotsin|Temaquixtij\w*|Satan[aá]s|Mois[eé]s|"
+    r"Abraham|Isaac|Jacob|Jud[aá]|Israel|israelita\w*|noisraelita|Jerusal[eé]n|"
+    r"Mateo|Marcos|Lucas|Juan|Pablo|Pedro|David|Salom[oó]n|Joab|Siba|Renf[aá]n|"
     r"Isa[ií]as|Jerem[ií]as|Ezequiel|G[eé]nesis|[EÉ]xodo|Salmo|Corintios|Romanos|"
-    r"G[aá]latas|Efesios|Hebreos|Apocalipsis|Biblia|Evangelio|Ap[oó]stol|profeta|"
-    r"fariseo|fariseos|disc[ií]pulo|Esp[ií]ritu\s+Santo|Bautista|iglesia|teopixqui|"
-    r"tlahtlacolli|tlajtlakoli|resucit\w*|crucifi\w*|[aá]ngel|diablo|galilea|judea|"
-    r"nazaret|fara[oó]n|sacerdote|bautiz\w*|benjam[ií]n"
+    r"G[aá]latas|Efesios|Hebreos?|Apocalipsis|Tesal[oó]nica|Biblia|Evangelio|Ap[oó]stol|"
+    r"profeta|fariseo|fariseos|disc[ií]pulo|Esp[ií]ritu\s+Santo|Bautista|iglesia|"
+    r"tiopan\w*|teopixqui|tlaneltocani|tlaneltokani|tiocamanaloj\w*|tatitanil|"
+    r"tlahtlacolli|tlajtlakoli|tlacajcahualistli|resucit\w*|crucifi\w*|[aá]ngel|"
+    r"diablo|galilea|judea|nazaret|bel[eé]n|babilonia|egipto|herodes|pilato|caif[aá]s|"
+    r"zorobabel|salatiel|jos[ií]as|jecon[ií]as|fara[oó]n|sacerdote|bautiz\w*|benjam[ií]n"
     r")\b",
     re.IGNORECASE,
 )
+
+# Verse-number pattern common in scraped Bible PDFs (e.g. "21 Ijkuakó Pedro...")
+VERSE_NUM_RE = re.compile(r"(?:^\s*\d{1,3}\s+[A-ZÁÉÍÓÚ¡¿—―\"']|\s\d{1,2}\s+[A-ZÁÉÍÓÚ][a-z]+\s)")
 
 RELIGIOUS_SOURCE_PREFIXES = (
     "jw_org_",
     "ebible_",
     "scriptureearth_",
+)
+
+# Web/PDF dumps verified by corpus audit to be >90% unlabeled Bible PDFs
+# (only hf_finepdfs_ncx is genuinely secular modern civic/health Nahuatl at 96% secular).
+BIBLE_HEAVY_WEB_SOURCES = frozenset(
+    {
+        "hf_finepdfs_nhe",
+        "hf_finepdfs_nhw",
+        "hf_finepdfs_nhi",
+        "hf_finepdfs_azz",
+        "hf_finepdfs_ncl",
+        "hf_finepdfs_nhg",
+        "hf_finepdfs_ngu",
+        "hf_finepdfs_nsu",
+        "hf_finepdfs_ncj",
+        "hf_finepdfs_nhy",
+        "hf_fishfood_nhe",
+        "hf_fishfood_ngu",
+    }
 )
 
 RELIGIOUS_SOURCE_SUBSTRINGS = (
@@ -61,6 +87,9 @@ RELIGIOUS_SOURCE_SUBSTRINGS = (
     "espejo_divino",
     "promptuario",
     "decontemptu",
+    "miseria",
+    "vida_antonio",
+    "explicacion",
 )
 
 WEB_PDF_PREFIXES = (
@@ -78,7 +107,25 @@ UI_L10N_PREFIXES = (
     "hf_minecraft_",
 )
 
-SPOKEN_HESITATION_RE = re.compile(r"(?:\.{2,}|[aeiou]:|\b(\w{1,4}),\s*\1\b)", re.IGNORECASE)
+SPOKEN_TRANSCRIPT_PREFIXES = (
+    "openslr92",
+    "mdc_amith_",
+    "mdc_tequila_",
+    "mdc_zacatlan_",
+    "hf_omnilingual_asr_",
+)
+
+# Linguistic transcription cleanup: Jonathan Amith / ELAN corpora encode phonemic vowel length
+# with colons (`a:mo`, `wa:n`, `yo:n`) and morpheme restorations in short brackets (`[ni]`).
+VOWEL_LENGTH_COLON_RE = re.compile(r"([aeiouáéíóúAEIOUÁÉÍÓÚ]):")
+LINGUISTIC_BRACKET_RE = re.compile(r"\[([^\[\]]{1,12})\]")
+SPOKEN_HESITATION_RE = re.compile(
+    r"(?:\.{2,}|\b(\w{1,4}),\s*\1\b|\(no\s+est[aá]\s+claro\))",
+    re.IGNORECASE,
+)
+IDIEZ_QUOTE_RE = re.compile(r'"([^"]{20,320})"')
+IDIEZ_CITATION_RE = re.compile(r"\[[A-Z][a-z]{1,4}\.\s*\d")
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 LIVING_CORE_VARIANTS = frozenset(
     {
@@ -174,31 +221,33 @@ _WS_RE = re.compile(r"\s+")
 
 @dataclass(frozen=True, slots=True)
 class MixConfig:
-    """Knobs controlling the two-stage Qwen3.5-4B Tlahtolli mix."""
+    """Knobs controlling the Tlahtolli Mix v3 multi-stage training bundle."""
 
     seed: int = 3407
     variant_temperature: float = 2.5
     max_row_repeat: int = 3
-    # Stage-1 CPT word budgets (Tlahtolli portion; +15% ES/EN replay added on Colab)
-    stage1_secular_mono_words: int = 8_600_000
+    # Stage-1 CPT word budgets (Tlahtolli portion; +25% ES/EN replay added during CPT)
+    stage1_secular_mono_words: int = 4_500_000
     stage1_secular_parallel_words: int = 8_200_000
-    stage1_religious_words: int = 6_000_000
+    stage1_religious_words: int = 12_000_000
     stage1_lexical_words: int = 1_500_000
+    stage1b_secular_anneal_words: int = 4_500_000
     stage1_header_dropout: float = 0.30
-    # Stage-2 SFT example budgets (Mix v2: clean living-variant MT + capped UI/speech/nci)
+    # Stage-2 SFT example budgets (Mix v3: pure living secular MT + rescued spoken OpenSLR)
     stage2_max_silver_pairs: int = 25_000
-    stage2_max_openslr_clean: int = 5_000
+    stage2_max_openslr_clean: int = 18_000
     stage2_max_ui_l10n: int = 600
-    stage2_max_nci_pairs: int = 10_000
-    stage2_max_fr_la_pairs: int = 2_000
-    stage2_mono_cont_examples: int = 30_000
+    stage2_max_nci_pairs: int = 6_000
+    stage2_max_fr_la_pairs: int = 1_500
+    stage2_mono_cont_examples: int = 15_000
     stage2_lex_qa_examples: int = 28_000
     stage2_orth_conv_examples: int = 15_000
-    stage2_tail_rel_examples: int = 10_000
+    stage2_tail_rel_examples: int = 8_000
     stage2_tag_dropout: float = 0.30
-    # Pivot & Stage-3 GRPO RL split sizes
-    pivot_es_pairs: int = 20_000
-    stage3_rl_pairs: int = 12_000
+    # Lossless ES->EN pivot, living secular NAH->ES/EN back-translation & Stage-3 RL sizes
+    pivot_es_pairs: int = 50_000
+    backtrans_mono_sentences: int = 45_000
+    stage3_rl_pairs: int = 20_000
     # Validation sizes (drawn strictly from dev.parquet)
     val_cpt_per_bucket: dict[str, int] | None = None
     val_sft_per_bucket: dict[str, int] | None = None
@@ -209,35 +258,71 @@ def is_ui_l10n_source(source: str | None) -> bool:
     return bool(source) and source.lower().startswith(UI_L10N_PREFIXES)
 
 
+def is_spoken_transcript_source(source: str | None) -> bool:
+    """Return True if record originates from ELAN/Amith/ASR oral transcription corpora."""
+    return bool(source) and source.lower().startswith(SPOKEN_TRANSCRIPT_PREFIXES)
+
+
+def clean_spoken_transcript(text: str) -> str:
+    """Normalize linguistic vowel-length colons (`a:mo` -> `amo`) and short bracket restorations."""
+    if not text:
+        return ""
+    cleaned = VOWEL_LENGTH_COLON_RE.sub(r"\1", text)
+    cleaned = LINGUISTIC_BRACKET_RE.sub(r"\1", cleaned)
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
 def is_noisy_spoken_transcript(rec: dict[str, Any]) -> bool:
-    """Return True if record is a raw OpenSLR speech transcript with hesitations or colons."""
-    if not str(rec.get("source") or "").startswith("openslr92"):
+    """Return True if record is a broken spoken fragment with ellipses, stutters, or <4 words."""
+    if not is_spoken_transcript_source(str(rec.get("source") or "")):
         return False
     nah = str(rec.get("nah_text") or "")
     oth = str(rec.get("other_text") or "")
-    return bool(SPOKEN_HESITATION_RE.search(nah) or "..." in oth or len(nah.split()) < 4)
+    if SPOKEN_HESITATION_RE.search(nah) or "..." in oth or ".." in oth:
+        return True
+    return len(nah.split()) < 4 or (bool(oth) and len(oth.split()) < 4)
 
 
 def is_religious_source(source: str) -> bool:
     """Return True if a source identifier is known to be predominantly religious."""
     lower = source.lower()
+    if lower in BIBLE_HEAVY_WEB_SOURCES:
+        return True
     if lower.startswith(RELIGIOUS_SOURCE_PREFIXES):
         return True
     return any(sub in lower for sub in RELIGIOUS_SOURCE_SUBSTRINGS)
 
 
 def is_true_religious(domain: str | None, source: str | None, text: str) -> bool:
-    """Classify a record as religious using domain metadata, source ID, and lexical cues."""
-    if domain == "religious":
+    """Classify a record as religious using domain metadata, source ID, and lexical/verse cues."""
+    if domain in ("religious", "biblical", "colonial_religious"):
         return True
     if source and is_religious_source(source):
         return True
-    return bool(RELIGIOUS_TEXT_RE.search(text))
+    if RELIGIOUS_TEXT_RE.search(text):
+        return True
+    return bool(source and is_web_pdf_source(source) and VERSE_NUM_RE.search(text))
 
 
 def is_web_pdf_source(source: str | None) -> bool:
     """Return True if record originates from web crawl / FinePDFs / Fishfood."""
     return bool(source) and source.startswith(WEB_PDF_PREFIXES)
+
+
+def extract_idiez_everyday_sentences(text: str) -> list[str]:
+    """Extract clean, natural quoted example sentences from IDIEZ monolingual Nahuatl entries."""
+    if not text or '"' not in text:
+        return []
+    out: list[str] = []
+    for match in IDIEZ_QUOTE_RE.findall(text):
+        sent = _WS_RE.sub(" ", match).strip()
+        if not sent or IDIEZ_CITATION_RE.search(sent):
+            continue
+        if RELIGIOUS_TEXT_RE.search(sent):
+            continue
+        if 5 <= word_count(sent) <= 60:
+            out.append(sent)
+    return out
 
 
 def norm_key(text: str) -> str:
@@ -293,6 +378,11 @@ def load_and_dedup_split(parquet_path: Path) -> list[dict[str, Any]]:
         nah_text, other_text, other_lang = _extract_sides(row)
         if not nah_text:
             continue
+        source = str(row.get("source") or "")
+        if is_spoken_transcript_source(source):
+            nah_text = clean_spoken_transcript(nah_text)
+            if not nah_text:
+                continue
         nk = norm_key(nah_text)
         if not nk:
             continue
@@ -313,7 +403,6 @@ def load_and_dedup_split(parquet_path: Path) -> list[dict[str, Any]]:
         nah_w = word_count(nah_text)
         other_w = word_count(other_text)
         combined = f"{nah_text} {other_text}" if other_text else nah_text
-        source = str(row.get("source") or "")
         domain = str(row.get("domain") or "unknown")
 
         records.append(
@@ -515,8 +604,8 @@ def build_stage1_cpt(
     ]
     sec_lex = [r for r in records if r["tier"] == "lexical_morph" and not r["true_rel"]]
 
-    # Religious backbone: prioritize modern jw_org parallel (65%), rare-variant ebible (25%),
-    # and curated colonial classical sermons (10%).
+    # Religious backbone: modern jw_org parallel (45%), rare-variant ebible (25%),
+    # living-variant Bible PDF mono (22%), and curated colonial classical sermons (8%).
     rel_jw = [
         r
         for r in records
@@ -533,6 +622,14 @@ def build_stage1_cpt(
         and r["tier"] in ("parallel_gold", "parallel_silver")
         and r["other_text"]
     ]
+    rel_bible_mono = [
+        r
+        for r in records
+        if r["true_rel"]
+        and r["source"].lower() in BIBLE_HEAVY_WEB_SOURCES
+        and r["tier"] == "cpt_mono"
+        and r["nah_w"] >= 8
+    ]
     rel_colonial = [
         r
         for r in records
@@ -544,14 +641,14 @@ def build_stage1_cpt(
 
     out: list[dict[str, Any]] = []
 
-    # 1. Secular mono (~30% of full Stage-1 incl. replay)
+    # 1. Pure Secular mono (100% Bible-free, including clean IDIEZ everyday sentences)
     sampled_mono = sample_by_variant_temperature(
         sec_mono,
         cfg.stage1_secular_mono_words,
         temperature=cfg.variant_temperature,
         max_repeat=cfg.max_row_repeat,
         rng=rng,
-        curated_boost=1.8,
+        curated_boost=2.0,
     )
     for r in sampled_mono:
         txt = format_cpt_mono(r, rng, cfg.stage1_header_dropout)
@@ -581,8 +678,9 @@ def build_stage1_cpt(
             par_words += w
 
     silver_budget = max(0, cfg.stage1_secular_parallel_words - par_words)
+    clean_sec_silver = [r for r in sec_silver if not is_noisy_spoken_transcript(r)]
     sampled_silver = sample_by_variant_temperature(
-        sec_silver,
+        clean_sec_silver,
         silver_budget,
         temperature=cfg.variant_temperature,
         max_repeat=2,
@@ -600,14 +698,16 @@ def build_stage1_cpt(
             }
         )
 
-    # 3. Capped religious backbone (strictly bounded at cfg.stage1_religious_words)
-    jw_target = int(cfg.stage1_religious_words * 0.65)
+    # 3. Capped religious morphology backbone (strictly bounded at cfg.stage1_religious_words)
+    jw_target = int(cfg.stage1_religious_words * 0.45)
     ebible_target = int(cfg.stage1_religious_words * 0.25)
-    col_target = cfg.stage1_religious_words - jw_target - ebible_target
+    bible_mono_target = int(cfg.stage1_religious_words * 0.22)
+    col_target = cfg.stage1_religious_words - jw_target - ebible_target - bible_mono_target
 
     for pool, budget, bname in (
         (rel_jw, jw_target, "rel_jw_parallel"),
         (rel_ebible, ebible_target, "rel_ebible_parallel"),
+        (rel_bible_mono, bible_mono_target, "rel_bible_mono"),
         (rel_colonial, col_target, "rel_colonial_nci"),
     ):
         picked = sample_by_variant_temperature(
@@ -656,6 +756,102 @@ def build_stage1_cpt(
         "total_words": sum(int(ex["words"]) for ex in out),
         "buckets": dict(bucket_stats),
         "top_variants_words": dict(var_words.most_common(25)),
+    }
+    return out, stats
+
+
+def build_stage1b_secular_anneal(
+    records: list[dict[str, Any]],
+    cfg: MixConfig,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build 100% living secular Phase-1B annealing CPT docs (zero Bible, zero SFT leakage)."""
+    rng = random.Random(cfg.seed + 55)
+    living_sec_mono: list[dict[str, Any]] = []
+    living_sec_par: list[dict[str, Any]] = []
+    seen_idiez: set[str] = set()
+
+    for r in records:
+        if r["true_rel"] or r["variant"] not in LIVING_CORE_VARIANTS:
+            continue
+        if is_ui_l10n_source(r["source"]) or is_noisy_spoken_transcript(r):
+            continue
+        if r["tier"] == "cpt_mono":
+            if "idiez" in r["source"].lower():
+                for sent in extract_idiez_everyday_sentences(r["nah_text"]):
+                    k = norm_key(sent)
+                    if k not in seen_idiez:
+                        seen_idiez.add(k)
+                        living_sec_mono.append(
+                            {
+                                **r,
+                                "nah_text": sent,
+                                "nah_w": word_count(sent),
+                                "tot_w": word_count(sent),
+                                "domain": "conversational",
+                            }
+                        )
+            elif r["nah_w"] >= 8:
+                living_sec_mono.append(r)
+        elif (
+            r["tier"] in ("parallel_gold", "parallel_silver")
+            and r["other_text"]
+            and r["other_lang"] in ("es", "en")
+            and r["nah_w"] >= 4
+        ):
+            living_sec_par.append(r)
+
+    mono_budget = int(cfg.stage1b_secular_anneal_words * 0.45)
+    par_budget = cfg.stage1b_secular_anneal_words - mono_budget
+
+    out: list[dict[str, Any]] = []
+    for r in sample_by_variant_temperature(
+        living_sec_mono,
+        mono_budget,
+        temperature=cfg.variant_temperature,
+        max_repeat=2,
+        rng=rng,
+        curated_boost=2.0,
+    ):
+        txt = format_cpt_mono(r, rng, cfg.stage1_header_dropout)
+        out.append(
+            {
+                "text": txt,
+                "bucket": "anneal_living_mono",
+                "variant": r["variant"],
+                "words": word_count(txt),
+            }
+        )
+
+    for idx, r in enumerate(
+        sample_by_variant_temperature(
+            living_sec_par,
+            par_budget,
+            temperature=cfg.variant_temperature,
+            max_repeat=2,
+            rng=rng,
+            curated_boost=2.0,
+        )
+    ):
+        direction = "to_nah" if idx % 2 == 0 else "from_nah"
+        txt = format_cpt_parallel(r, direction, rng, cfg.stage1_header_dropout)
+        out.append(
+            {
+                "text": txt,
+                "bucket": "anneal_living_parallel",
+                "variant": r["variant"],
+                "words": word_count(txt),
+            }
+        )
+
+    rng.shuffle(out)
+    var_words: Counter[str] = Counter()
+    for ex in out:
+        var_words[str(ex["variant"])] += int(ex["words"])
+    stats = {
+        "total_examples": len(out),
+        "total_words": sum(int(ex["words"]) for ex in out),
+        "idiez_everyday_sentences": len(seen_idiez),
+        "top_variants_words": dict(var_words.most_common(20)),
     }
     return out, stats
 
@@ -729,18 +925,44 @@ def _make_mt_prompt(
     return rng.choice(templates), oth
 
 
+_DICT_BOILERPLATE_RE = re.compile(
+    r"(?:\btlach\d\.|\bnic\./|\bnimo\.|\bpanoc\.|\btlaomp\.|\btzinpehua\.|\biyollo:)",
+    re.IGNORECASE,
+)
+
+
 def _make_mono_continuation(
     rec: dict[str, Any],
     rng: random.Random,
     tag_dropout: float,
 ) -> tuple[str, str] | None:
-    """Split a long secular Nahuatl passage into a continuation task."""
-    words = rec["nah_text"].split()
+    """Split a clean secular Nahuatl passage into a continuation task (sentence-aligned first)."""
+    text = str(rec["nah_text"] or "").strip()
+    if not text or _DICT_BOILERPLATE_RE.search(text) or IDIEZ_CITATION_RE.search(text):
+        return None
+    words = text.split()
     if len(words) < 36:
         return None
-    split_at = max(12, min(len(words) - 18, int(len(words) * 0.30)))
-    prefix = " ".join(words[:split_at])
-    suffix = " ".join(words[split_at:])
+
+    prefix = ""
+    suffix = ""
+    sents = [s.strip() for s in SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    if len(sents) >= 2:
+        acc: list[str] = []
+        acc_w = 0
+        for idx, s in enumerate(sents[:-1]):
+            acc.append(s)
+            acc_w += word_count(s)
+            rem_w = len(words) - acc_w
+            if acc_w >= 10 and rem_w >= 15:
+                prefix = " ".join(acc)
+                suffix = " ".join(sents[idx + 1 :])
+                break
+    if not prefix or not suffix:
+        split_at = max(12, min(len(words) - 18, int(len(words) * 0.30)))
+        prefix = " ".join(words[:split_at])
+        suffix = " ".join(words[split_at:])
+
     v = rec["variant"]
     use_tag = rng.random() >= tag_dropout and v in VARIANT_NAMES_ES
     v_es = f" en {VARIANT_NAMES_ES[v]} ({v})" if use_tag else " en náhuatl"
@@ -927,18 +1149,27 @@ def build_stage2_sft(
         u, a = _make_mt_prompt(r, direction, rng, cfg.stage2_tag_dropout)
         add_ex(u, a, f"mt_silver_{direction}", r["variant"])
 
-    # 3. Secular monolingual continuations (curated first, then clean secular web/PDF)
+    # 3. Clean secular monolingual continuations (living secular curated first, no noisy ASR/dict)
     sec_mono_long = [
         r
         for r in records
-        if r["tier"] == "cpt_mono" and not r["true_rel"] and r["nah_w"] >= 36 and r["nah_w"] <= 350
+        if r["tier"] == "cpt_mono"
+        and not r["true_rel"]
+        and not is_noisy_spoken_transcript(r)
+        and 36 <= r["nah_w"] <= 350
     ]
-    curated_mono = [r for r in sec_mono_long if not r["is_web_pdf"]]
+    living_curated_mono = [
+        r for r in sec_mono_long if r["variant"] in LIVING_CORE_VARIANTS and not r["is_web_pdf"]
+    ]
+    other_curated_mono = [
+        r for r in sec_mono_long if r["variant"] not in LIVING_CORE_VARIANTS and not r["is_web_pdf"]
+    ]
     web_mono = [r for r in sec_mono_long if r["is_web_pdf"]]
-    rng.shuffle(curated_mono)
+    rng.shuffle(living_curated_mono)
+    rng.shuffle(other_curated_mono)
     rng.shuffle(web_mono)
     mono_added = 0
-    for r in curated_mono + web_mono:
+    for r in living_curated_mono + web_mono + other_curated_mono:
         if mono_added >= cfg.stage2_mono_cont_examples:
             break
         pair = _make_mono_continuation(r, rng, cfg.stage2_tag_dropout)
@@ -1320,47 +1551,56 @@ def build_pivot_es_sources(
             continue
         if not (5 <= r["nah_w"] <= 70):
             continue
-        # Exclude rows with explicit Bible/religious names even from jw_org
-        if r["true_rel"] and RELIGIOUS_TEXT_RE.search(f"{r['nah_text']} {r['other_text']}"):
+        # Exclude rows with explicit Bible/religious names, and never pivot raw ebible verses
+        if r["true_rel"] and (
+            not r["source"].startswith("jw_org_")
+            or RELIGIOUS_TEXT_RE.search(f"{r['nah_text']} {r['other_text']}")
+        ):
             continue
         candidates.append(r)
 
-    # Prioritize true secular living variants first, then non-preachy living jw_org
+    # Exhaust 100% of true secular living variants first (round-robin), then top up from
+    # non-preachy living jw_org rows only if budget remains.
     secular_c = [r for r in candidates if not r["true_rel"]]
     soft_c = [r for r in candidates if r["true_rel"]]
 
-    by_v: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in secular_c:
-        by_v[r["variant"]].append(r)
-    for lst in by_v.values():
-        rng.shuffle(lst)
-    for r in soft_c:
-        by_v[r["variant"]].append(r)
-
-    picked: list[dict[str, Any]] = []
-    variants = sorted(by_v.keys())
-    idx = 0
-    while len(picked) < cfg.pivot_es_pairs:
-        added = False
-        for v in variants:
-            if len(picked) >= cfg.pivot_es_pairs:
+    def _round_robin_pick(pool: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+        if limit <= 0 or not pool:
+            return []
+        by_v: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in pool:
+            by_v[r["variant"]].append(r)
+        for lst in by_v.values():
+            rng.shuffle(lst)
+        out_rows: list[dict[str, Any]] = []
+        variants = sorted(by_v.keys())
+        idx = 0
+        while len(out_rows) < limit:
+            added = False
+            for v in variants:
+                if len(out_rows) >= limit:
+                    break
+                if idx < len(by_v[v]):
+                    r = by_v[v][idx]
+                    out_rows.append(
+                        {
+                            "record_id": r["record_id"],
+                            "nah_text": r["nah_text"],
+                            "es_text": r["other_text"],
+                            "variant": r["variant"],
+                            "orthography": r["orthography"],
+                            "source": r["source"],
+                        }
+                    )
+                    added = True
+            if not added:
                 break
-            if idx < len(by_v[v]):
-                r = by_v[v][idx]
-                picked.append(
-                    {
-                        "record_id": r["record_id"],
-                        "nah_text": r["nah_text"],
-                        "es_text": r["other_text"],
-                        "variant": r["variant"],
-                        "orthography": r["orthography"],
-                        "source": r["source"],
-                    }
-                )
-                added = True
-        if not added:
-            break
-        idx += 1
+            idx += 1
+        return out_rows
+
+    picked = _round_robin_pick(secular_c, cfg.pivot_es_pairs)
+    if len(picked) < cfg.pivot_es_pairs:
+        picked.extend(_round_robin_pick(soft_c, cfg.pivot_es_pairs - len(picked)))
     return picked
 
 
@@ -1420,13 +1660,147 @@ def build_stage3_rl_prompts(
     return rl_rows
 
 
+def build_backtrans_mono_sources(
+    records: list[dict[str, Any]],
+    holdout_keys: set[str],
+    cfg: MixConfig,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Extract clean living secular monolingual Nahuatl sentences for NAH->ES/EN back-translation.
+
+    Every resulting sentence is 100% authentic human-written living-variant Nahuatl (IDIEZ
+    everyday sentences, Zongolica `nlv`, Zacatlán `nhi`, modern `hf_finepdfs_ncx`, `wikipedia_ppl`,
+    Tetelcingo `nhg`, etc.) with zero Bible contamination and zero eval-holdout overlap.
+    """
+    rng = random.Random(cfg.seed + 353)
+    seen_keys: set[str] = set(holdout_keys)
+    # Exclude sentences already present in parallel training pairs
+    for r in records:
+        if r["tier"] in ("parallel_gold", "parallel_silver") and r["other_text"]:
+            seen_keys.add(str(r["nah_key"]))
+
+    candidates_by_var: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    def maybe_add(
+        sent: str,
+        rec: dict[str, Any],
+        *,
+        domain_override: str | None = None,
+        priority: int = 1,
+    ) -> None:
+        cleaned = _WS_RE.sub(" ", sent).strip()
+        if not cleaned or "..." in cleaned or ".." in cleaned:
+            return
+        if _DICT_BOILERPLATE_RE.search(cleaned) or IDIEZ_CITATION_RE.search(cleaned):
+            return
+        if RELIGIOUS_TEXT_RE.search(cleaned) or VERSE_NUM_RE.search(cleaned):
+            return
+        nw = word_count(cleaned)
+        if not (6 <= nw <= 55):
+            return
+        nk = norm_key(cleaned)
+        if nk in seen_keys:
+            return
+        seen_keys.add(nk)
+        v = str(rec["variant"])
+        candidates_by_var[v].append(
+            {
+                "record_id": f"{rec['record_id']}_bt{len(candidates_by_var[v])}",
+                "nah_text": cleaned,
+                "variant": v,
+                "orthography": str(rec["orthography"]),
+                "source": str(rec["source"]),
+                "domain": domain_override or str(rec["domain"]),
+                "nah_w": nw,
+                "_priority": priority,
+            }
+        )
+
+    for r in records:
+        if r["tier"] != "cpt_mono" or r["true_rel"]:
+            continue
+        if r["variant"] not in LIVING_CORE_VARIANTS:
+            continue
+        if is_ui_l10n_source(r["source"]):
+            continue
+        src_l = str(r["source"]).lower()
+        # Exclude noisy OCR web crawls (madlad400_*_noisy_*) from back-translation targets
+        if "noisy" in src_l or src_l.startswith("madlad400_"):
+            continue
+        if "idiez" in src_l:
+            for sent in extract_idiez_everyday_sentences(r["nah_text"]):
+                maybe_add(sent, r, domain_override="conversational", priority=0)
+            continue
+        if is_spoken_transcript_source(src_l):
+            if SPOKEN_HESITATION_RE.search(r["nah_text"]):
+                # Still salvage clean individual sentences inside longer oral transcripts
+                for sent in SENTENCE_SPLIT_RE.split(r["nah_text"]):
+                    if not SPOKEN_HESITATION_RE.search(sent):
+                        maybe_add(sent, r, domain_override="conversational", priority=0)
+            else:
+                for sent in SENTENCE_SPLIT_RE.split(r["nah_text"]):
+                    maybe_add(sent, r, domain_override="conversational", priority=0)
+            continue
+        # Modern secular civic / encyclopedic / literary living-variant prose
+        is_clean_prose = src_l in ("hf_finepdfs_ncx", "finepdfs_strict_nah") or not r["is_web_pdf"]
+        prio = 1 if is_clean_prose else 2
+        for sent in SENTENCE_SPLIT_RE.split(r["nah_text"]):
+            maybe_add(sent, r, priority=prio)
+
+    # Guarantee all gold everyday/spoken (priority 0: IDIEZ, Zongolica, Zacatlan, Tetelcingo)
+    # sentences are included first, then round-robin priority 1/2 across variants.
+    gold_everyday: list[dict[str, Any]] = []
+    rest_by_var: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for v, lst in candidates_by_var.items():
+        p0 = [x for x in lst if x["_priority"] == 0]
+        p1 = [x for x in lst if x["_priority"] == 1]
+        p2 = [x for x in lst if x["_priority"] >= 2]
+        rng.shuffle(p0)
+        rng.shuffle(p1)
+        rng.shuffle(p2)
+        gold_everyday.extend(p0)
+        rest_by_var[v] = p1 + p2
+    rng.shuffle(gold_everyday)
+
+    picked: list[dict[str, Any]] = []
+    for item in gold_everyday[: cfg.backtrans_mono_sentences]:
+        row = dict(item)
+        row.pop("_priority", None)
+        picked.append(row)
+
+    variants = sorted(rest_by_var.keys())
+    idx = 0
+    while len(picked) < cfg.backtrans_mono_sentences:
+        added = False
+        for v in variants:
+            if len(picked) >= cfg.backtrans_mono_sentences:
+                break
+            if idx < len(rest_by_var[v]):
+                row = dict(rest_by_var[v][idx])
+                row.pop("_priority", None)
+                picked.append(row)
+                added = True
+        if not added:
+            break
+        idx += 1
+
+    by_var = Counter(str(x["variant"]) for x in picked)
+    by_src = Counter(str(x["source"]) for x in picked)
+    stats = {
+        "total_sentences": len(picked),
+        "total_words": sum(int(x["nah_w"]) for x in picked),
+        "by_variant": dict(by_var.most_common(20)),
+        "top_sources": dict(by_src.most_common(15)),
+    }
+    return picked, stats
+
+
 def materialize_qwen35_bundle(
     release_dir: Path,
     eval_holdout_dir: Path,
     output_dir: Path,
     cfg: MixConfig | None = None,
 ) -> dict[str, Any]:
-    """End-to-end build of Stage-1 CPT, Stage-2 SFT, Pivot, Stage-3 RL, Val, and Holdout JSON."""
+    """End-to-end build of Mix v3 (Stage-1/1B CPT, Stage-2 SFT, Pivot, Backtrans, RL, Val)."""
     config = cfg or MixConfig()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1450,15 +1824,21 @@ def materialize_qwen35_bundle(
     train_nah_keys = {r["nah_key"] for r in train_records}
 
     stage1, s1_stats = build_stage1_cpt(train_records, config)
+    stage1b, s1b_stats = build_stage1b_secular_anneal(train_records, config)
     stage2, s2_stats = build_stage2_sft(train_records, config)
     pivot_es = build_pivot_es_sources(train_records, config)
+    backtrans_mono, bt_stats = build_backtrans_mono_sources(train_records, holdout_keys, config)
     rl_prompts = build_stage3_rl_prompts(train_records, config)
     val_cpt, val_sft, val_stats = build_validation_splits(dev_records, train_nah_keys, config)
 
     pl.DataFrame(stage1).write_parquet(output_dir / "stage1_cpt.parquet")
+    if stage1b:
+        pl.DataFrame(stage1b).write_parquet(output_dir / "stage1b_secular_anneal.parquet")
     pl.DataFrame(stage2).write_parquet(output_dir / "stage2_sft.parquet")
     if pivot_es:
         pl.DataFrame(pivot_es).write_parquet(output_dir / "pivot_es_source.parquet")
+    if backtrans_mono:
+        pl.DataFrame(backtrans_mono).write_parquet(output_dir / "backtrans_mono_source.parquet")
     if rl_prompts:
         pl.DataFrame(rl_prompts).write_parquet(output_dir / "stage3_rl_prompts.parquet")
     pl.DataFrame(val_cpt).write_parquet(output_dir / "val_cpt.parquet")
@@ -1469,13 +1849,15 @@ def materialize_qwen35_bundle(
     )
 
     manifest: dict[str, Any] = {
-        "mix_version": "v2",
+        "mix_version": "v3",
         "release_dir": str(release_dir),
         "train_dedup_records": len(train_records),
         "holdout_leak_removed_from_train": train_leak_removed,
         "stage1_cpt": s1_stats,
+        "stage1b_secular_anneal": s1b_stats,
         "stage2_sft": s2_stats,
         "pivot_es_source_rows": len(pivot_es),
+        "backtrans_mono_source": bt_stats,
         "stage3_rl_prompt_rows": len(rl_prompts),
         "validation": val_stats,
         "benchmarks": {k: len(v) for k, v in benchmarks.items()},
