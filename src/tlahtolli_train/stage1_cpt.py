@@ -281,6 +281,7 @@ def main() -> None:
         embedding_learning_rate=args.embed_lr,
         bf16=True,
         fp16=False,
+        gradient_checkpointing=(gc_arg is not False),
         optim=args.optim,
         weight_decay=0.01,
         lr_scheduler_type="cosine",
