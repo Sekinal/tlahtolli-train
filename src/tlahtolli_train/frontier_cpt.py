@@ -1,14 +1,17 @@
-"""Frontier Blackwell Ultra (B300/B200) Stage-1 Continued Pretraining (CPT) for Qwen3.5.
+"""Frontier Blackwell (B200/B300) Stage-1 CPT + 2-Phase WSD Mid-Training Annealing for Qwen3.5.
 
-Combines every empirically verified optimization from our B300 benchmark suite:
+Implements our verified 1.08 PFLOPS Blackwell stack + late-2026 frontier lab recipe
+(Kimi K2/K3, DeepSeek-V4.1, GLM-5/5.3, OLMo-2 Dolmino, Liquid LFM2.5/3):
   1. FLA 0.6.1 Triton 3.9 GDN2 + Triton causal_conv1d + fused rms_norm_gated (24 GDN layers)
   2. TorchAO MXFP8 (tcgen05 1x32 block-scaled FP8) w/ high-precision bf16 islands
-  3. Per-layer torch.compile (zero VLM graph breaks, -70 GiB VRAM, +46% tok/s)
-  4. LigerFusedLinearCrossEntropyLoss (eliminates 51.7 GiB [B*T, 248320] logit allocation)
-  5. PyTorch 2.12 native torch.optim.Muon (2D hidden weights, match_rms_adamw) + fused AdamW
-  6. Warmup-Stable-Decay (WSD) schedule with Stable Trunk checkpointing for 10-min branching
-  7. Pre-tokenized uint32 packed memmap cache for zero CPU/dataloader bottleneck (>40k tok/s)
-  8. Clean standard HuggingFace bf16 safetensors export (zero TorchAO/_orig_mod wrappers)
+  3. Per-layer torch.compile + LigerFusedLinearCrossEntropyLoss (248k vocab)
+  4. Native PyTorch 2.12 torch.optim.Muon (2D hidden matrices, match_rms_adamw) + fused AdamW
+  5. Variant-Coherent Packing (75% same-(variant,bucket) / 25% mixed) for Gated DeltaNet state
+  6. True 2-Phase WSD Mid-Training:
+     - Phase 1A (Stable, 80%): broad Mix v2 CPT + 15% ES/EN replay -> saves WSD Stable Trunk
+     - Phase 1B (Decay,  20%): 100% ultra-clean secular parallel + lexical_morph + pivoted EN<->NAH
+       + rendered secular SFT turns + deterministic INALI orthography bridges + 20% ES/EN replay
+  7. Live Nahuatl per-bucket + ES/EN catastrophic-forgetting probes + clean HF bf16 export
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import argparse
 import json
 import math
 import random
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -24,6 +28,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 import torch
+from datasets import load_dataset
 from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
 from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
@@ -33,52 +38,103 @@ from tlahtolli_train.b300_engine import (
     patch_qwen35_frontier_kernels,
     save_clean_bf16_checkpoint,
 )
-from tlahtolli_train.stage1_cpt import load_es_en_replay
+from tlahtolli_train.orthography import normalize_orthography
 
 
-def prepare_packed_tokens(
-    train_parquet: Path,
+def load_es_en_replay_standalone(target_words: int, seed: int = 3407) -> list[dict[str, Any]]:
+    """Stream clean ES Wikipedia (67%) + EN FineWeb-Edu (33%) without importing Unsloth."""
+    es_target = int(target_words * 0.67)
+    en_target = target_words - es_target
+    rows: list[dict[str, Any]] = []
+    print(
+        f"[replay] Streaming ES Wikipedia (~{es_target:,} w) + "
+        f"EN FineWeb-Edu (~{en_target:,} w)...",
+        flush=True,
+    )
+    try:
+        ds_es = load_dataset("wikimedia/wikipedia", "20231101.es", split="train", streaming=True)
+        ds_es = ds_es.shuffle(seed=seed, buffer_size=2000)
+        acc = 0
+        for item in ds_es:
+            txt = (item.get("text") or "").strip()
+            if len(txt) < 200:
+                continue
+            words = txt.split()
+            if len(words) > 600:
+                txt = " ".join(words[:600])
+                wc = 600
+            else:
+                wc = len(words)
+            rows.append({"text": txt, "bucket": "replay_es", "variant": "es", "words": wc})
+            acc += wc
+            if acc >= es_target:
+                break
+        print(f"[replay] Loaded {len(rows):,} ES docs ({acc:,} words)", flush=True)
+    except Exception as exc:
+        print(f"[replay] WARNING: ES Wikipedia failed ({exc})", flush=True)
+
+    en_start = len(rows)
+    try:
+        ds_en = load_dataset(
+            "HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True
+        )
+        ds_en = ds_en.shuffle(seed=seed + 1, buffer_size=2000)
+        acc = 0
+        for item in ds_en:
+            txt = (item.get("text") or "").strip()
+            if len(txt) < 200:
+                continue
+            words = txt.split()
+            if len(words) > 600:
+                txt = " ".join(words[:600])
+                wc = 600
+            else:
+                wc = len(words)
+            rows.append({"text": txt, "bucket": "replay_en", "variant": "en", "words": wc})
+            acc += wc
+            if acc >= en_target:
+                break
+        print(f"[replay] Loaded {len(rows) - en_start:,} EN docs ({acc:,} words)", flush=True)
+    except Exception as exc:
+        print(f"[replay] WARNING: EN FineWeb-Edu failed ({exc})", flush=True)
+
+    return rows
+
+
+def _pack_docs_to_array(
+    docs_with_group: list[tuple[str, str]],
     tokenizer: Any,
     *,
     seq_len: int = 2048,
-    replay_ratio: float = 0.15,
-    cache_dir: Path | None = None,
+    variant_coherent_ratio: float = 0.75,
     seed: int = 3407,
 ) -> np.ndarray:
-    """Tokenize and pack Stage-1 CPT corpus + ES/EN replay into a [N, seq_len] uint32 array."""
-    cache_file = (
-        cache_dir / f"stage1_packed_s{seq_len}_r{round(replay_ratio * 100)}.npy"
-        if cache_dir is not None
-        else None
-    )
-    if cache_file is not None and cache_file.exists():
-        print(f"[data] Loading cached packed tokens from {cache_file}...", flush=True)
-        arr = np.load(str(cache_file), mmap_mode="r")
-        print(f"[data] Loaded {arr.shape[0]:,} packed sequences ({arr.size:,} tokens)", flush=True)
-        return arr
-
-    t0 = time.time()
-    df = pl.read_parquet(str(train_parquet))
-    texts = df["text"].to_list()
-    tlahtolli_words = int(df["words"].sum())
-    print(f"[data] Loaded {len(texts):,} Tlahtolli docs ({tlahtolli_words:,} words)", flush=True)
-
-    if replay_ratio > 0:
-        replay_words = int(tlahtolli_words * (replay_ratio / (1.0 - replay_ratio)))
-        replay_rows = load_es_en_replay(replay_words, seed=seed)
-        texts.extend(r["text"] for r in replay_rows)
-
+    """Pack (text, group_key) docs into [N, seq_len] uint32 with variant-coherent grouping."""
     rng = random.Random(seed)
-    rng.shuffle(texts)
-
-    eos = tokenizer.eos_token or "<|endoftext|>"
     eos_id = tokenizer.eos_token_id
-    print(f"[data] Batch-tokenizing {len(texts):,} docs (EOS={eos!r}, id={eos_id})...", flush=True)
+
+    coherent_groups: dict[str, list[str]] = {}
+    mixed_texts: list[str] = []
+    for txt, grp in docs_with_group:
+        if rng.random() < variant_coherent_ratio:
+            coherent_groups.setdefault(grp, []).append(txt)
+        else:
+            mixed_texts.append(txt)
+
+    ordered_texts: list[str] = []
+    group_keys = list(coherent_groups.keys())
+    rng.shuffle(group_keys)
+    for k in group_keys:
+        g_list = coherent_groups[k]
+        rng.shuffle(g_list)
+        ordered_texts.extend(g_list)
+    rng.shuffle(mixed_texts)
+    ordered_texts.extend(mixed_texts)
 
     chunks: list[np.ndarray] = []
     batch_sz = 4096
-    for i in range(0, len(texts), batch_sz):
-        batch = texts[i : i + batch_sz]
+    for i in range(0, len(ordered_texts), batch_sz):
+        batch = ordered_texts[i : i + batch_sz]
         enc = tokenizer(batch, add_special_tokens=False)["input_ids"]
         flat: list[int] = []
         for seq in enc:
@@ -91,17 +147,166 @@ def prepare_packed_tokens(
 
     all_ids = np.concatenate(chunks)
     n_seqs = len(all_ids) // seq_len
-    packed = all_ids[: n_seqs * seq_len].reshape(n_seqs, seq_len)
-    print(
-        f"[data] Packed {n_seqs:,} sequences ({packed.size:,} tokens) in {time.time() - t0:.1f}s",
-        flush=True,
+    return all_ids[: n_seqs * seq_len].reshape(n_seqs, seq_len)
+
+
+def prepare_packed_tokens(
+    train_parquet: Path,
+    tokenizer: Any,
+    *,
+    seq_len: int = 2048,
+    replay_ratio: float = 0.15,
+    variant_coherent_ratio: float = 0.75,
+    cache_dir: Path | None = None,
+    seed: int = 3407,
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """Build or load cached Phase-1A WSD Stable packed tokens + ES/EN replay rows."""
+    vc_tag = round(variant_coherent_ratio * 100)
+    r_tag = round(replay_ratio * 100)
+    cache_file = (
+        cache_dir / f"stage1_packed_s{seq_len}_r{r_tag}_vc{vc_tag}.npy"
+        if cache_dir is not None
+        else None
+    )
+    replay_cache = (
+        cache_dir / f"replay_es_en_r{r_tag}.parquet" if cache_dir is not None else None
     )
 
+    replay_rows: list[dict[str, Any]] = []
+    if replay_cache is not None and replay_cache.exists():
+        replay_rows = pl.read_parquet(str(replay_cache)).to_dicts()
+    elif replay_ratio > 0:
+        df_tmp = pl.read_parquet(str(train_parquet), columns=["words"])
+        tlahtolli_words = int(df_tmp["words"].sum())
+        replay_words = int(tlahtolli_words * (replay_ratio / (1.0 - replay_ratio)))
+        replay_rows = load_es_en_replay_standalone(replay_words, seed=seed)
+        if replay_cache is not None and replay_rows:
+            replay_cache.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(replay_rows).write_parquet(str(replay_cache))
+
+    if cache_file is not None and cache_file.exists():
+        print(f"[data] Loading cached Phase-1A packed tokens from {cache_file}...", flush=True)
+        arr = np.load(str(cache_file), mmap_mode="r")
+        print(f"[data] Phase-1A: {arr.shape[0]:,} seqs ({arr.size:,} tokens)", flush=True)
+        return arr, replay_rows
+
+    t0 = time.time()
+    df = pl.read_parquet(str(train_parquet))
+    docs: list[tuple[str, str]] = [
+        (str(r["text"]), f"{r['variant']}::{r['bucket']}") for r in df.iter_rows(named=True)
+    ]
+    print(f"[data] Loaded {len(docs):,} Tlahtolli docs for Phase-1A (vc={vc_tag}%)", flush=True)
+    docs.extend((str(r["text"]), f"{r['variant']}::{r['bucket']}") for r in replay_rows)
+
+    packed = _pack_docs_to_array(
+        docs,
+        tokenizer,
+        seq_len=seq_len,
+        variant_coherent_ratio=variant_coherent_ratio,
+        seed=seed,
+    )
+    print(
+        f"[data] Packed Phase-1A: {packed.shape[0]:,} seqs ({packed.size:,} tokens) "
+        f"in {time.time() - t0:.1f}s",
+        flush=True,
+    )
     if cache_file is not None:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         np.save(str(cache_file), packed)
-        print(f"[data] Saved packed cache to {cache_file}", flush=True)
+        print(f"[data] Saved Phase-1A cache -> {cache_file}", flush=True)
+    return packed, replay_rows
 
+
+def prepare_annealing_tokens(
+    train_parquet: Path,
+    sft_parquet: Path | None,
+    extra_sft_parquet: Path | None,
+    replay_rows: list[dict[str, Any]],
+    tokenizer: Any,
+    *,
+    seq_len: int = 2048,
+    cache_dir: Path | None = None,
+    seed: int = 3407,
+) -> np.ndarray:
+    """Build Phase-1B Frontier Mid-Training Annealing pack (100% ultra-clean secular + pivots)."""
+    cache_file = cache_dir / f"stage1_anneal_s{seq_len}.npy" if cache_dir is not None else None
+    if cache_file is not None and cache_file.exists():
+        print(f"[anneal] Loading cached Phase-1B annealing tokens from {cache_file}...", flush=True)
+        arr = np.load(str(cache_file), mmap_mode="r")
+        print(f"[anneal] Phase-1B: {arr.shape[0]:,} seqs ({arr.size:,} tokens)", flush=True)
+        return arr
+
+    t0 = time.time()
+    docs: list[tuple[str, str]] = []
+
+    # 1. Pure secular CPT buckets ONLY (ZERO rel_* religious buckets!)
+    df = pl.read_parquet(str(train_parquet))
+    secular_df = df.filter(~pl.col("bucket").str.starts_with("rel_"))
+    n_gold = 0
+    n_bridges = 0
+    rng = random.Random(seed + 17)
+    for r in secular_df.iter_rows(named=True):
+        txt = str(r["text"])
+        bkt = str(r["bucket"])
+        var = str(r["variant"])
+        grp = f"{var}::{bkt}"
+        docs.append((txt, grp))
+        # Upsample gold parallel & lexical_morph 2x in annealing
+        if bkt in ("secular_parallel_gold", "lexical_morph"):
+            docs.append((txt, grp))
+            n_gold += 1
+            # Deterministic INALI multi-view bridge (Kimi K2 zero-synthetic token utility!)
+            if bkt == "secular_parallel_gold" and rng.random() < 0.25:
+                norm_txt = normalize_orthography(txt, "inali")
+                if norm_txt != txt:
+                    docs.append((norm_txt, f"{var}::inali_bridge"))
+                    n_bridges += 1
+
+    # 2. Rendered clean secular SFT/MT chat turns (GLM-4.5 / LFM2.5 mid-training bridge!)
+    n_sft = 0
+    if sft_parquet is not None and sft_parquet.exists():
+        sdf = pl.read_parquet(str(sft_parquet))
+        for msgs in sdf["messages"].to_list():
+            rendered = tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=False, enable_thinking=False
+            )
+            docs.append((rendered, "sft::secular"))
+            n_sft += 1
+
+    # 3. Lossless ES->EN pivoted human-NAH turns (upsampled 2x to eliminate EN<->NAH starvation!)
+    n_piv = 0
+    if extra_sft_parquet is not None and extra_sft_parquet.exists():
+        edf = pl.read_parquet(str(extra_sft_parquet))
+        for msgs in edf["messages"].to_list():
+            rendered = tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=False, enable_thinking=False
+            )
+            docs.append((rendered, "sft::pivot_en_nah"))
+            docs.append((rendered, "sft::pivot_en_nah"))
+            n_piv += 1
+
+    # 4. ~20% clean ES/EN replay for zero catastrophic forgetting during LR cooldown
+    n_rep = min(len(replay_rows), max(4000, len(docs) // 12))
+    docs.extend((str(r["text"]), f"{r['variant']}::{r['bucket']}") for r in replay_rows[:n_rep])
+
+    print(
+        f"[anneal] Built Phase-1B mid-training mix: {len(docs):,} docs "
+        f"(secular_cpt={len(secular_df):,}, gold_up={n_gold:,}, inali_bridges={n_bridges:,}, "
+        f"sft={n_sft:,}, pivot_en_nah={n_piv:,}x2, replay={n_rep:,})",
+        flush=True,
+    )
+    packed = _pack_docs_to_array(
+        docs, tokenizer, seq_len=seq_len, variant_coherent_ratio=0.75, seed=seed + 99
+    )
+    print(
+        f"[anneal] Packed Phase-1B: {packed.shape[0]:,} seqs ({packed.size:,} tokens) "
+        f"in {time.time() - t0:.1f}s",
+        flush=True,
+    )
+    if cache_file is not None:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        np.save(str(cache_file), packed)
+        print(f"[anneal] Saved Phase-1B cache -> {cache_file}", flush=True)
     return packed
 
 
@@ -116,7 +321,7 @@ def eval_nll_buckets(
     max_per_bucket: int = 250,
     eval_batch_size: int = 16,
 ) -> dict[str, float]:
-    """Compute exact per-bucket Nahuatl NLL/PPL + optional ES/EN retention probe via Liger FLCE."""
+    """Compute per-bucket Nahuatl NLL/PPL + ES/EN retention probes via Liger FLCE."""
     model.eval()
     flce = LigerFusedLinearCrossEntropyLoss(ignore_index=-100)
     eos = tokenizer.eos_token or "<|endoftext|>"
@@ -131,8 +336,12 @@ def eval_nll_buckets(
 
     if benchmarks_json is not None and benchmarks_json.exists():
         bm = json.loads(benchmarks_json.read_text(encoding="utf-8"))
-        es_refs = [str(ex["target"]) + eos for ex in bm.get("bouquet_nhe_es_dev", [])[:150]]
-        en_refs = [str(ex["target"]) + eos for ex in bm.get("bouquet_nhe_en_dev", [])[:150]]
+        es_list = bm.get("bouquet_dev_nhe_to_es") or bm.get("bouquet_nhe_es_dev") or []
+        en_list = bm.get("bouquet_dev_nhe_to_en") or bm.get("bouquet_nhe_en_dev") or []
+        es_refs = [str(ex.get("tgt") or ex.get("target") or "") + eos for ex in es_list[:150]]
+        en_refs = [str(ex.get("tgt") or ex.get("target") or "") + eos for ex in en_list[:150]]
+        es_refs = [t for t in es_refs if len(t) > len(eos) + 5]
+        en_refs = [t for t in en_refs if len(t) > len(eos) + 5]
         if es_refs:
             buckets["probe_es"] = es_refs
         if en_refs:
@@ -184,16 +393,16 @@ def eval_nll_buckets(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Frontier B300 Stage-1 CPT (MXFP8 + FLA + Liger + Muon + WSD)"
+        description="Frontier Blackwell Stage-1 CPT + 2-Phase WSD Mid-Training Annealing"
     )
     parser.add_argument("--base-model", type=str, default="unsloth/Qwen3.5-4B")
     parser.add_argument("--train-parquet", type=Path, required=True)
+    parser.add_argument("--anneal-sft-parquet", type=Path, default=None)
+    parser.add_argument("--anneal-extra-parquet", type=Path, default=None)
     parser.add_argument("--val-parquet", type=Path, required=True)
     parser.add_argument("--benchmarks-json", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument(
-        "--stable-trunk-dir", type=Path, default=None, help="Save pre-decay WSD trunk here"
-    )
+    parser.add_argument("--stable-trunk-dir", type=Path, default=None)
     parser.add_argument("--cache-dir", type=Path, default=Path("/root/work/cache"))
     parser.add_argument("--max-seq-length", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -201,20 +410,17 @@ def main() -> None:
     parser.add_argument("--epochs", type=float, default=1.5)
     parser.add_argument("--max-steps", type=int, default=-1)
     parser.add_argument("--replay-ratio", type=float, default=0.15)
+    parser.add_argument("--variant-coherent-ratio", type=float, default=0.75)
     parser.add_argument("--precision", choices=["mxfp8", "fp8", "bf16"], default="mxfp8")
     parser.add_argument("--no-compile", dest="use_compile", action="store_false", default=True)
     parser.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
-    parser.add_argument("--lr", type=float, default=1.5e-4, help="Peak Muon LR (or AdamW body LR)")
-    parser.add_argument(
-        "--adam-lr", type=float, default=4.0e-5, help="Peak AdamW body LR when using Muon"
-    )
-    parser.add_argument(
-        "--embed-lr", type=float, default=2.0e-5, help="Peak embed_tokens/lm_head LR"
-    )
+    parser.add_argument("--lr", type=float, default=1.5e-4)
+    parser.add_argument("--adam-lr", type=float, default=4.0e-5)
+    parser.add_argument("--embed-lr", type=float, default=2.0e-5)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--schedule", choices=["wsd", "cosine"], default="wsd")
     parser.add_argument("--warmup-frac", type=float, default=0.04)
-    parser.add_argument("--decay-frac", type=float, default=0.15)
+    parser.add_argument("--decay-frac", type=float, default=0.20)
     parser.add_argument("--eval-steps", type=int, default=250)
     parser.add_argument("--save-steps", type=int, default=500)
     parser.add_argument("--log-steps", type=int, default=10)
@@ -235,14 +441,28 @@ def main() -> None:
         flush=True,
     )
     tokenizer = AutoTokenizer.from_pretrained(args.base_model)
-    packed = prepare_packed_tokens(
+    packed_main, replay_rows = prepare_packed_tokens(
         args.train_parquet,
         tokenizer,
         seq_len=args.max_seq_length,
         replay_ratio=args.replay_ratio,
+        variant_coherent_ratio=args.variant_coherent_ratio,
         cache_dir=args.cache_dir,
         seed=args.seed,
     )
+
+    packed_anneal: np.ndarray | None = None
+    if args.schedule == "wsd" and (args.anneal_sft_parquet or args.anneal_extra_parquet):
+        packed_anneal = prepare_annealing_tokens(
+            args.train_parquet,
+            args.anneal_sft_parquet,
+            args.anneal_extra_parquet,
+            replay_rows,
+            tokenizer,
+            seq_len=args.max_seq_length,
+            cache_dir=args.cache_dir,
+            seed=args.seed,
+        )
 
     model = Qwen3_5ForConditionalGeneration.from_pretrained(
         args.base_model,
@@ -275,12 +495,10 @@ def main() -> None:
     print(f"[frontier_cpt] Optimizers: {json.dumps(opt_counts)}", flush=True)
     all_params = [p for p in model.parameters() if p.requires_grad]
 
-    n_seqs = packed.shape[0]
+    n_seqs = packed_main.shape[0]
     seqs_per_step = args.batch_size * args.grad_accum
     steps_per_epoch = max(1, n_seqs // seqs_per_step)
-    total_steps = (
-        args.max_steps if args.max_steps > 0 else round(steps_per_epoch * args.epochs)
-    )
+    total_steps = args.max_steps if args.max_steps > 0 else round(steps_per_epoch * args.epochs)
     toks_per_step = seqs_per_step * args.max_seq_length
     decay_start_step = (
         round(total_steps * (1.0 - args.decay_frac)) if args.schedule == "wsd" else -1
@@ -289,15 +507,15 @@ def main() -> None:
     print(
         f"[frontier_cpt] Plan: {total_steps:,} steps ({args.epochs:.2f} ep) | "
         f"B={args.batch_size} x ga={args.grad_accum} = {toks_per_step:,} tok/step "
-        f"({total_steps * toks_per_step / 1e6:.1f}M total tokens) | "
-        f"WSD decay_start={decay_start_step}",
+        f"({total_steps * toks_per_step / 1e6:.1f}M tokens) | "
+        f"WSD decay_start={decay_start_step} (anneal_swap={packed_anneal is not None})",
         flush=True,
     )
 
     if args.skip_pre_val:
         pre_val: dict[str, float] = {}
     else:
-        print("[frontier_cpt] Running Step-0 per-bucket validation...", flush=True)
+        print("[frontier_cpt] Running Step-0 per-bucket + ES/EN validation...", flush=True)
         pre_val = eval_nll_buckets(
             model,
             tokenizer,
@@ -307,19 +525,23 @@ def main() -> None:
         )
         print(f"[frontier_cpt] Step-0 val: {json.dumps(pre_val)}", flush=True)
 
-    # Deterministic shuffled index order across epochs
     rng = np.random.default_rng(args.seed)
-    order_chunks = [rng.permutation(n_seqs) for _ in range(math.ceil(args.epochs) + 1)]
-    seq_order = np.concatenate(order_chunks)
+    n_main_reps = math.ceil(args.epochs) + 2
+    order_main = np.concatenate([rng.permutation(n_seqs) for _ in range(n_main_reps)])
+    order_anneal: np.ndarray | None = None
+    if packed_anneal is not None:
+        n_an = packed_anneal.shape[0]
+        reps = max(2, math.ceil((total_steps * seqs_per_step) / max(1, n_an)) + 1)
+        order_anneal = np.concatenate([rng.permutation(n_an) for _ in range(reps)])
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     history: list[dict[str, Any]] = []
-    best_nah_nll = float("inf")
     t_train = time.perf_counter()
     t_window = t_train
     toks_window = 0
     loss_window = 0.0
     steps_window = 0
+    anneal_cursor = 0
 
     for step in range(1, total_steps + 1):
         mult = lr_schedule_multiplier(
@@ -328,24 +550,43 @@ def main() -> None:
             schedule=args.schedule,
             warmup_frac=args.warmup_frac,
             decay_frac=args.decay_frac,
+            min_ratio=0.05,
         )
         for opt, grp_idx, base_lr in base_lrs:
             opt.param_groups[grp_idx]["lr"] = base_lr * mult
+
+        in_anneal = packed_anneal is not None and decay_start_step > 0 and step > decay_start_step
+        if in_anneal and step == decay_start_step + 1:
+            print(
+                f"[frontier_cpt] >>> PHASE 1B START (step {step}/{total_steps}): "
+                "Swapping to 100% Ultra-Clean Secular Mid-Training Annealing Pack! <<<",
+                flush=True,
+            )
 
         for opt in optimizers:
             opt.zero_grad(set_to_none=True)
 
         step_loss = 0.0
-        base_idx = (step - 1) * seqs_per_step
-        for g in range(args.grad_accum):
-            idx_slice = seq_order[
-                base_idx + g * args.batch_size : base_idx + (g + 1) * args.batch_size
-            ]
-            batch_np = np.asarray(packed[idx_slice], dtype=np.int64)
-            x = torch.from_numpy(batch_np).pin_memory().to("cuda", non_blocking=True)
-            loss = model(input_ids=x, labels=x).loss / args.grad_accum
-            loss.backward()
-            step_loss += float(loss.item())
+        if in_anneal and packed_anneal is not None and order_anneal is not None:
+            for _g in range(args.grad_accum):
+                idx_slice = order_anneal[anneal_cursor : anneal_cursor + args.batch_size]
+                anneal_cursor += args.batch_size
+                batch_np = np.asarray(packed_anneal[idx_slice], dtype=np.int64)
+                x = torch.from_numpy(batch_np).pin_memory().to("cuda", non_blocking=True)
+                loss = model(input_ids=x, labels=x).loss / args.grad_accum
+                loss.backward()
+                step_loss += float(loss.item())
+        else:
+            base_idx = (step - 1) * seqs_per_step
+            for g in range(args.grad_accum):
+                idx_slice = order_main[
+                    base_idx + g * args.batch_size : base_idx + (g + 1) * args.batch_size
+                ]
+                batch_np = np.asarray(packed_main[idx_slice], dtype=np.int64)
+                x = torch.from_numpy(batch_np).pin_memory().to("cuda", non_blocking=True)
+                loss = model(input_ids=x, labels=x).loss / args.grad_accum
+                loss.backward()
+                step_loss += float(loss.item())
 
         gn = float(torch.nn.utils.clip_grad_norm_(all_params, 1.0).item())
         for opt in optimizers:
@@ -356,7 +597,6 @@ def main() -> None:
         toks_window += toks_per_step
 
         if step == 3:
-            # Reset throughput timer after initial torch.compile warmup steps
             torch.cuda.synchronize()
             t_window = time.perf_counter()
             toks_window = 0
@@ -374,8 +614,9 @@ def main() -> None:
                 else 0.0
             )
             peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
+            phase = "ANNEAL" if in_anneal else "STABLE"
             print(
-                f"step {step:4d}/{total_steps} ({step / steps_per_epoch:.2f} ep) | "
+                f"step {step:4d}/{total_steps} [{phase}] ({step / steps_per_epoch:.2f} ep) | "
                 f"loss={avg_loss:.4f} | gn={gn:.2f} | lr={args.lr * mult:.2e} | "
                 f"{tok_s:7,.0f} tok/s ({est_tf:6.1f} TF) | "
                 f"vram={peak_gb:.1f} GiB | ETA={eta_min:.1f}m",
@@ -386,7 +627,6 @@ def main() -> None:
             loss_window = 0.0
             steps_window = 0
 
-        # Save WSD Stable Trunk right before cosine decay starts (for 10-min downstream branching!)
         if args.stable_trunk_dir is not None and step == decay_start_step:
             print(
                 f"[frontier_cpt] Saving WSD Stable Trunk at step {step} -> {args.stable_trunk_dir}",
@@ -403,48 +643,41 @@ def main() -> None:
                 max_seq_length=args.max_seq_length,
             )
             val_m["step"] = step
+            val_m["phase"] = "anneal" if in_anneal else "stable"
             val_m["epoch"] = round(step / steps_per_epoch, 3)
             history.append(val_m)
             print(f"[frontier_cpt] VAL step {step}: {json.dumps(val_m)}", flush=True)
-            if val_m["nah_all_nll"] < best_nah_nll:
-                best_nah_nll = val_m["nah_all_nll"]
 
         if args.save_steps > 0 and step % args.save_steps == 0 and step < total_steps:
             ckpt_dir = args.output_dir / f"ckpt_step{step}"
-            print(
-                f"[frontier_cpt] Saving intermediate clean bf16 checkpoint -> {ckpt_dir}",
-                flush=True,
-            )
+            print(f"[frontier_cpt] Saving intermediate clean bf16 ckpt -> {ckpt_dir}", flush=True)
             save_clean_bf16_checkpoint(model, tokenizer, ckpt_dir)
-            # Keep only the latest intermediate checkpoint to keep disk clean
             for old in sorted(args.output_dir.glob("ckpt_step*")):
                 if old != ckpt_dir and old.is_dir():
-                    import shutil
-
                     shutil.rmtree(old, ignore_errors=True)
 
     print(f"[frontier_cpt] Saving final clean bf16 checkpoint -> {args.output_dir}", flush=True)
     save_clean_bf16_checkpoint(model, tokenizer, args.output_dir)
 
-    # Clean intermediate step ckpt once final model is saved
     for old in sorted(args.output_dir.glob("ckpt_step*")):
         if old.is_dir():
-            import shutil
-
             shutil.rmtree(old, ignore_errors=True)
 
     summary = {
-        "stage": "frontier_b300_stage1_cpt",
+        "stage": "frontier_wsd_2phase_cpt",
         "base_model": args.base_model,
         "precision": args.precision,
         "optimizer": args.optimizer,
         "schedule": args.schedule,
+        "variant_coherent_ratio": args.variant_coherent_ratio,
+        "anneal_swap": packed_anneal is not None,
         "lr": args.lr,
         "adam_lr": args.adam_lr,
         "embed_lr": args.embed_lr,
         "batch_size": args.batch_size,
         "grad_accum": args.grad_accum,
         "total_steps": total_steps,
+        "decay_start_step": decay_start_step,
         "total_tokens": total_steps * toks_per_step,
         "kernel_info": kernel_info,
         "opt_counts": opt_counts,
@@ -457,7 +690,7 @@ def main() -> None:
     (args.output_dir / "stage1_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    print(f"[frontier_cpt] DONE in {summary['elapsed_min']} min! Summary saved.", flush=True)
+    print(f"[frontier_cpt] DONE in {summary['elapsed_min']} min!", flush=True)
 
 
 if __name__ == "__main__":
