@@ -16,6 +16,7 @@ Architecture facts verified from `Qwen/Qwen4-35B-A3B` and `transformers>=5.26.0.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import json
@@ -24,6 +25,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
 
     import torch
@@ -108,6 +110,7 @@ def _build_rslora_classes() -> tuple[type[Any], type[Any]]:
             self.r = r
             self.alpha = float(alpha)
             self.scaling = float(alpha) / math.sqrt(float(r))
+            self.adapter_enabled = True
             self.drop: nn.Module = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
 
             dev = base.weight.device
@@ -118,6 +121,8 @@ def _build_rslora_classes() -> tuple[type[Any], type[Any]]:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             base_out: torch.Tensor = self.base(x)
+            if not self.adapter_enabled:
+                return base_out
             dx: torch.Tensor = self.drop(x)
             delta = F.linear(F.linear(dx, self.lora_A), self.lora_B)
             return base_out + delta * self.scaling
@@ -160,6 +165,7 @@ def _build_rslora_classes() -> tuple[type[Any], type[Any]]:
             self.r = r
             self.alpha = float(alpha)
             self.scaling = float(alpha) / math.sqrt(float(r))
+            self.adapter_enabled = True
             self.drop: nn.Module = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
 
             dev = gate_up.device
@@ -211,18 +217,26 @@ def _build_rslora_classes() -> tuple[type[Any], type[Any]]:
                 ].cumsum(0, dtype=torch.int32)
 
                 sorted_x = hidden_states[sorted_tok].to(gate_up_base.dtype).contiguous()
-                dx = self.drop(sorted_x).contiguous()
                 gu_base = F.grouped_mm(sorted_x, gate_up_base.transpose(1, 2), offs=offs)
-                gu_mid = F.grouped_mm(dx, self.gate_up_lora_A.transpose(1, 2), offs=offs)
-                gu_lo = F.grouped_mm(gu_mid, self.gate_up_lora_B.transpose(1, 2), offs=offs)
-                gate, up = (gu_base + gu_lo * self.scaling).chunk(2, dim=-1)
+                if self.adapter_enabled:
+                    dx = self.drop(sorted_x).contiguous()
+                    gu_mid = F.grouped_mm(dx, self.gate_up_lora_A.transpose(1, 2), offs=offs)
+                    gu_lo = F.grouped_mm(gu_mid, self.gate_up_lora_B.transpose(1, 2), offs=offs)
+                    gu_combined = gu_base + gu_lo * self.scaling
+                else:
+                    gu_combined = gu_base
+                gate, up = gu_combined.chunk(2, dim=-1)
                 inter = (self.act_fn(gate) * up).to(down_base.dtype).contiguous()
 
-                di = self.drop(inter).contiguous()
                 dn_base = F.grouped_mm(inter, down_base.transpose(1, 2), offs=offs)
-                dn_mid = F.grouped_mm(di, self.down_lora_A.transpose(1, 2), offs=offs)
-                dn_lo = F.grouped_mm(dn_mid, self.down_lora_B.transpose(1, 2), offs=offs)
-                weighted = (dn_base + dn_lo * self.scaling) * sorted_w.to(dn_base.dtype)
+                if self.adapter_enabled:
+                    di = self.drop(inter).contiguous()
+                    dn_mid = F.grouped_mm(di, self.down_lora_A.transpose(1, 2), offs=offs)
+                    dn_lo = F.grouped_mm(dn_mid, self.down_lora_B.transpose(1, 2), offs=offs)
+                    dn_combined = dn_base + dn_lo * self.scaling
+                else:
+                    dn_combined = dn_base
+                weighted = dn_combined * sorted_w.to(dn_base.dtype)
 
                 out = torch.zeros_like(hidden_states)
                 out.index_add_(0, sorted_tok, weighted.to(out.dtype))
@@ -243,19 +257,27 @@ def _build_rslora_classes() -> tuple[type[Any], type[Any]]:
                 cur = hidden_states[token_idx]
 
                 gu_base = F.linear(cur, gate_up_base[e])
-                gu_delta = F.linear(
-                    F.linear(self.drop(cur), self.gate_up_lora_A[e]),
-                    self.gate_up_lora_B[e],
-                )
-                gate, up = (gu_base + gu_delta * self.scaling).chunk(2, dim=-1)
+                if self.adapter_enabled:
+                    gu_delta = F.linear(
+                        F.linear(self.drop(cur), self.gate_up_lora_A[e]),
+                        self.gate_up_lora_B[e],
+                    )
+                    gu_combined = gu_base + gu_delta * self.scaling
+                else:
+                    gu_combined = gu_base
+                gate, up = gu_combined.chunk(2, dim=-1)
                 inter = self.act_fn(gate) * up
 
                 dn_base = F.linear(inter, down_base[e])
-                dn_delta = F.linear(
-                    F.linear(self.drop(inter), self.down_lora_A[e]),
-                    self.down_lora_B[e],
-                )
-                cur_out = (dn_base + dn_delta * self.scaling) * top_k_weights[
+                if self.adapter_enabled:
+                    dn_delta = F.linear(
+                        F.linear(self.drop(inter), self.down_lora_A[e]),
+                        self.down_lora_B[e],
+                    )
+                    dn_combined = dn_base + dn_delta * self.scaling
+                else:
+                    dn_combined = dn_base
+                cur_out = dn_combined * top_k_weights[
                     token_idx, top_k_pos, None
                 ]
                 final_hidden_states.index_add_(0, token_idx, cur_out.to(final_hidden_states.dtype))
@@ -385,6 +407,23 @@ def merge_qwen4_moe_rslora(model: nn.Module) -> int:
             _set_submodule(model, name, mod_any.merge_to_base())
             merged += 1
     return merged
+
+
+@contextlib.contextmanager
+def disable_qwen4_rslora(model: nn.Module) -> Generator[None]:
+    """Temporarily disable all Qwen4 rsLoRA adapters (zero-memory exact π_ref forward pass)."""
+    toggled: list[tuple[Any, bool]] = []
+    for mod in model.modules():
+        if getattr(mod, "_tlahtolli_rslora_kind", "") in ("linear", "experts"):
+            mod_any: Any = mod
+            prev = bool(getattr(mod_any, "adapter_enabled", True))
+            mod_any.adapter_enabled = False
+            toggled.append((mod_any, prev))
+    try:
+        yield
+    finally:
+        for mod_any, prev in toggled:
+            mod_any.adapter_enabled = prev
 
 
 def save_qwen4_delta_checkpoint(
