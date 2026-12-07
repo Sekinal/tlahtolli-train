@@ -1,0 +1,180 @@
+{
+  "mix_version": "v2",
+  "release_dir": "/Users/thermostatic/.gemini/antigravity/scratch/tlahtolli/data/releases/v2.1_research_all",
+  "train_dedup_records": 1132926,
+  "holdout_leak_removed_from_train": 497,
+  "stage1_cpt": {
+    "total_examples": 498437,
+    "total_words": 26443832,
+    "buckets": {
+      "secular_parallel_gold": {
+        "examples": 108206,
+        "words": 6203545
+      },
+      "rel_ebible_parallel": {
+        "examples": 30766,
+        "words": 1669581
+      },
+      "secular_mono": {
+        "examples": 232306,
+        "words": 9921477
+      },
+      "secular_parallel_silver": {
+        "examples": 66217,
+        "words": 2350464
+      },
+      "rel_jw_parallel": {
+        "examples": 47367,
+        "words": 4161734
+      },
+      "rel_colonial_nci": {
+        "examples": 5566,
+        "words": 637030
+      },
+      "lexical_morph": {
+        "examples": 8009,
+        "words": 1500001
+      }
+    },
+    "top_variants_words": {
+      "nci": 7263531,
+      "nhe": 2312892,
+      "ncx": 2203632,
+      "unknown": 1741750,
+      "ncj": 1682602,
+      "ngu": 1616219,
+      "azz": 1521395,
+      "nch": 1483662,
+      "nhi": 1204534,
+      "nhw": 1133534,
+      "nhg": 708634,
+      "ppl": 696983,
+      "nlv": 580444,
+      "ncl": 454119,
+      "nsu": 433053,
+      "nhk": 403269,
+      "nhn": 394690,
+      "nhx": 209391,
+      "nhy": 183690,
+      "nhq": 101115,
+      "npl": 98081,
+      "nhm": 11295,
+      "nln": 3181,
+      "nhc": 610,
+      "nhv": 459
+    }
+  },
+  "stage2_sft": {
+    "total_examples": 210479,
+    "total_words": 12967708,
+    "tasks": {
+      "mt_gold_from_nah": {
+        "examples": 52939,
+        "words": 3366545
+      },
+      "lexical_qa": {
+        "examples": 28000,
+        "words": 468656
+      },
+      "orthography_conv": {
+        "examples": 15000,
+        "words": 998906
+      },
+      "mono_continuation": {
+        "examples": 30000,
+        "words": 3003192
+      },
+      "mt_gold_to_nah": {
+        "examples": 52939,
+        "words": 3517051
+      },
+      "tail_variant_mt": {
+        "examples": 10000,
+        "words": 509940
+      },
+      "mt_silver_from_nah": {
+        "examples": 10800,
+        "words": 536780
+      },
+      "mt_silver_to_nah": {
+        "examples": 10801,
+        "words": 566638
+      }
+    },
+    "top_variants_examples": {
+      "nci": 55966,
+      "nhe": 26334,
+      "unknown": 19190,
+      "ncx": 18257,
+      "ncj": 17403,
+      "nhi": 15385,
+      "ppl": 11552,
+      "azz": 7879,
+      "ncl": 7323,
+      "nlv": 6692,
+      "nhw": 6154,
+      "ngu": 4201,
+      "nhg": 3020,
+      "nch": 2336,
+      "nhx": 1793,
+      "nsu": 1754,
+      "nhn": 1391,
+      "nhy": 1125,
+      "nhk": 1005,
+      "npl": 1000,
+      "nhm": 258,
+      "nhq": 242,
+      "nln": 160,
+      "nhc": 14,
+      "nhv": 10
+    }
+  },
+  "pivot_es_source_rows": 20000,
+  "stage3_rl_prompt_rows": 12000,
+  "validation": {
+    "dev_dedup_total": 73808,
+    "dev_after_train_leak_filter": 73808,
+    "val_cpt_examples": 2400,
+    "val_cpt_buckets": {
+      "secular_mono": 800,
+      "secular_parallel": 800,
+      "lexical_morph": 400,
+      "religious_parallel": 400
+    },
+    "val_sft_examples": 1973,
+    "val_sft_buckets": {
+      "secular_mt": 1000,
+      "secular_mono_cont": 400,
+      "lexical_orth": 273,
+      "religious_mt": 300
+    }
+  },
+  "benchmarks": {
+    "americasnlp2021_dev_es_to_nah": 671,
+    "americasnlp2021_dev_nah_to_es": 671,
+    "bouquet_dev_nhe_to_es": 504,
+    "bouquet_dev_es_to_nhe": 504,
+    "bouquet_dev_nhe_to_en": 504,
+    "bouquet_dev_en_to_nhe": 504,
+    "bouquet_dev_azz_to_es": 504,
+    "bouquet_dev_es_to_azz": 504,
+    "bouquet_dev_azz_to_en": 504,
+    "bouquet_dev_en_to_azz": 504,
+    "bouquet_dev_nlv_to_es": 504,
+    "bouquet_dev_es_to_nlv": 504,
+    "bouquet_dev_nlv_to_en": 504,
+    "bouquet_dev_en_to_nlv": 504,
+    "bouquet_test_nhe_to_es": 854,
+    "bouquet_test_es_to_nhe": 854,
+    "bouquet_test_nhe_to_en": 854,
+    "bouquet_test_en_to_nhe": 854,
+    "bouquet_test_azz_to_es": 854,
+    "bouquet_test_es_to_azz": 854,
+    "bouquet_test_azz_to_en": 854,
+    "bouquet_test_en_to_azz": 854,
+    "bouquet_test_nlv_to_es": 854,
+    "bouquet_test_es_to_nlv": 854,
+    "bouquet_test_nlv_to_en": 854,
+    "bouquet_test_en_to_nlv": 854
+  }
+}

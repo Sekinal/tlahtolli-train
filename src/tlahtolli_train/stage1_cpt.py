@@ -151,58 +151,69 @@ def main() -> None:
     parser.add_argument("--eval-steps", type=int, default=150)
     parser.add_argument("--save-steps", type=int, default=300)
     parser.add_argument("--skip-pre-val", action="store_true", default=False)
+    parser.add_argument("--full-finetuning", action="store_true", default=False)
     parser.add_argument("--train-embeddings", action="store_true", default=True)
     parser.add_argument("--no-train-embeddings", dest="train_embeddings", action="store_false")
     parser.add_argument("--skip-merge", action="store_true", default=False)
     args = parser.parse_args()
 
     t0 = time.time()
-    print(f"[stage1] Loading {args.base_model} in bf16 (load_in_4bit=False)...", flush=True)
+    mode_label = "FULL bf16" if args.full_finetuning else f"bf16 rsLoRA r={args.lora_r}"
+    print(f"[stage1] Loading {args.base_model} ({mode_label}, load_in_4bit=False)...", flush=True)
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=args.base_model,
         max_seq_length=args.max_seq_length,
         dtype=torch.bfloat16,
         load_in_4bit=False,
+        full_finetuning=args.full_finetuning,
     )
-
-    # All 12 text linear projections: full_attn (8 layers) + linear_attn Gated DeltaNet (24 layers) + MLP
-    target_modules = [
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "in_proj_qkv",
-        "in_proj_z",
-        "in_proj_a",
-        "in_proj_b",
-        "out_proj",
-        "gate_proj",
-        "up_proj",
-        "down_proj",
-    ]
-    if args.train_embeddings:
-        # Note: Qwen3.5-4B has tie_word_embeddings=True; Unsloth handles embed_tokens + lm_head cleanly
-        target_modules.extend(["embed_tokens", "lm_head"])
 
     gc_arg: bool | str = (
         False if args.grad_ckpt == "none" else (True if args.grad_ckpt == "true" else "unsloth")
     )
-    print(
-        f"[stage1] Attaching bf16 rsLoRA r={args.lora_r}, alpha={args.lora_alpha}, "
-        f"grad_ckpt={gc_arg}, optim={args.optim}, targets={target_modules}",
-        flush=True,
-    )
-    model = FastLanguageModel.get_peft_model(
-        model,
-        r=args.lora_r,
-        target_modules=target_modules,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=0,
-        bias="none",
-        use_gradient_checkpointing=gc_arg,
-        random_state=3407,
-        use_rslora=True,
-    )
+    if args.full_finetuning:
+        print(
+            f"[stage1] FULL bf16 CPT enabled (grad_ckpt={gc_arg}, optim={args.optim}, lr={args.lr})",
+            flush=True,
+        )
+        if gc_arg is False and hasattr(model, "gradient_checkpointing_disable"):
+            model.gradient_checkpointing_disable()
+    else:
+        # All 12 text linear projections: full_attn (8 layers) + linear_attn Gated DeltaNet (24 layers) + MLP
+        target_modules = [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "in_proj_qkv",
+            "in_proj_z",
+            "in_proj_a",
+            "in_proj_b",
+            "out_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ]
+        if args.train_embeddings:
+            # Note: Qwen3.5-4B has tie_word_embeddings=True; Unsloth handles embed_tokens + lm_head cleanly
+            target_modules.extend(["embed_tokens", "lm_head"])
+
+        print(
+            f"[stage1] Attaching bf16 rsLoRA r={args.lora_r}, alpha={args.lora_alpha}, "
+            f"grad_ckpt={gc_arg}, optim={args.optim}, targets={target_modules}",
+            flush=True,
+        )
+        model = FastLanguageModel.get_peft_model(
+            model,
+            r=args.lora_r,
+            target_modules=target_modules,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0,
+            bias="none",
+            use_gradient_checkpointing=gc_arg,
+            random_state=3407,
+            use_rslora=True,
+        )
 
     # Explicitly freeze any vision encoder parameters so text CPT never touches vision weights
     frozen_vis = 0
@@ -333,14 +344,22 @@ def main() -> None:
     print(f"[stage1] Saved summary to {args.output_dir / 'stage1_summary.json'}", flush=True)
 
     if not args.skip_merge:
-        print(f"[stage1] Merging Stage-1 CPT LoRA into bf16 at {args.merged_dir}...", flush=True)
-        args.merged_dir.mkdir(parents=True, exist_ok=True)
-        model.save_pretrained_merged(
-            str(args.merged_dir),
-            tokenizer,
-            save_method="merged_16bit",
-        )
-        print(f"[stage1] Merged bf16 checkpoint saved to {args.merged_dir}", flush=True)
+        if args.full_finetuning:
+            print(f"[stage1] Full bf16 model already saved at {args.output_dir}; symlinking/copying to {args.merged_dir}", flush=True)
+            args.merged_dir.parent.mkdir(parents=True, exist_ok=True)
+            if args.merged_dir.exists() or args.merged_dir.is_symlink():
+                pass
+            else:
+                args.merged_dir.symlink_to(args.output_dir.resolve())
+        else:
+            print(f"[stage1] Merging Stage-1 CPT LoRA into bf16 at {args.merged_dir}...", flush=True)
+            args.merged_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained_merged(
+                str(args.merged_dir),
+                tokenizer,
+                save_method="merged_16bit",
+            )
+            print(f"[stage1] Merged bf16 checkpoint saved to {args.merged_dir}", flush=True)
 
 
 if __name__ == "__main__":

@@ -71,6 +71,35 @@ WEB_PDF_PREFIXES = (
     "glot500_",
 )
 
+UI_L10N_PREFIXES = (
+    "opus_translatewiki",
+    "opus_mozilla",
+    "hf_pontoon_",
+    "hf_minecraft_",
+)
+
+SPOKEN_HESITATION_RE = re.compile(r"(?:\.{2,}|[aeiou]:|\b(\w{1,4}),\s*\1\b)", re.IGNORECASE)
+
+LIVING_CORE_VARIANTS = frozenset(
+    {
+        "nhe",
+        "nhw",
+        "nch",
+        "azz",
+        "nlv",
+        "ngu",
+        "ncx",
+        "ncj",
+        "nhi",
+        "ncl",
+        "nhg",
+        "nsu",
+        "ppl",
+        "nhx",
+        "nhn",
+    }
+)
+
 TIER_PRIORITY: dict[str, int] = {
     "parallel_gold": 0,
     "parallel_silver": 1,
@@ -156,16 +185,37 @@ class MixConfig:
     stage1_religious_words: int = 6_000_000
     stage1_lexical_words: int = 1_500_000
     stage1_header_dropout: float = 0.30
-    # Stage-2 SFT example budgets (Tlahtolli portion; +20% ES/EN chat replay added on Colab)
-    stage2_max_silver_pairs: int = 45_000
-    stage2_mono_cont_examples: int = 35_000
-    stage2_lex_qa_examples: int = 35_000
+    # Stage-2 SFT example budgets (Mix v2: clean living-variant MT + capped UI/speech/nci)
+    stage2_max_silver_pairs: int = 25_000
+    stage2_max_openslr_clean: int = 5_000
+    stage2_max_ui_l10n: int = 600
+    stage2_max_nci_pairs: int = 10_000
+    stage2_max_fr_la_pairs: int = 2_000
+    stage2_mono_cont_examples: int = 30_000
+    stage2_lex_qa_examples: int = 28_000
     stage2_orth_conv_examples: int = 15_000
-    stage2_tail_rel_examples: int = 8_000
+    stage2_tail_rel_examples: int = 10_000
     stage2_tag_dropout: float = 0.30
+    # Pivot & Stage-3 GRPO RL split sizes
+    pivot_es_pairs: int = 20_000
+    stage3_rl_pairs: int = 12_000
     # Validation sizes (drawn strictly from dev.parquet)
     val_cpt_per_bucket: dict[str, int] | None = None
     val_sft_per_bucket: dict[str, int] | None = None
+
+
+def is_ui_l10n_source(source: str | None) -> bool:
+    """Return True if record originates from software/game UI localization strings."""
+    return bool(source) and source.lower().startswith(UI_L10N_PREFIXES)
+
+
+def is_noisy_spoken_transcript(rec: dict[str, Any]) -> bool:
+    """Return True if record is a raw OpenSLR speech transcript with hesitations or colons."""
+    if not str(rec.get("source") or "").startswith("openslr92"):
+        return False
+    nah = str(rec.get("nah_text") or "")
+    oth = str(rec.get("other_text") or "")
+    return bool(SPOKEN_HESITATION_RE.search(nah) or "..." in oth or len(nah.split()) < 4)
 
 
 def is_religious_source(source: str) -> bool:
@@ -787,23 +837,92 @@ def build_stage2_sft(
             }
         )
 
-    # 1. ALL secular parallel_gold in BOTH directions
-    sec_gold = [
+    # 1. Clean secular parallel_gold (Mix v2: cap UI/l10n, fr/la, and Classical nci;
+    #    boost living modern dialects 2x-3x so living Nahuatl dominates Stage 2!)
+    sec_gold_all = [
         r for r in records if r["tier"] == "parallel_gold" and not r["true_rel"] and r["other_text"]
     ]
-    for r in sec_gold:
+    ui_pool: list[dict[str, Any]] = []
+    fr_la_pool: list[dict[str, Any]] = []
+    nci_pool: list[dict[str, Any]] = []
+    living_gold: list[dict[str, Any]] = []
+    other_gold: list[dict[str, Any]] = []
+
+    for r in sec_gold_all:
+        if is_ui_l10n_source(r["source"]):
+            ui_pool.append(r)
+        elif r["other_lang"] in ("fr", "la"):
+            fr_la_pool.append(r)
+        elif r["variant"] == "nci":
+            nci_pool.append(r)
+        elif r["variant"] in LIVING_CORE_VARIANTS:
+            living_gold.append(r)
+        else:
+            other_gold.append(r)
+
+    rng.shuffle(ui_pool)
+    rng.shuffle(fr_la_pool)
+    rng.shuffle(nci_pool)
+
+    # Living gold pairs: include 100% in BOTH directions, plus upsample sparse living
+    # variants (nlv, azz, nhw, ngu, nhe, ppl, ncl, nhg, nsu, nhx, nhn) up to 2x!
+    by_living_v: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in living_gold:
+        by_living_v[r["variant"]].append(r)
+
+    for v, v_rows in sorted(by_living_v.items()):
+        # Give clean sparse living variants (e.g. nlv, azz, nhw, ngu, ppl) an extra pass
+        # with fresh random prompt templates so modern dialects are well balanced.
+        reps = 2 if len(v_rows) < 4000 else 1
+        for _ in range(reps):
+            for r in v_rows:
+                for direction in ("to_nah", "from_nah"):
+                    u, a = _make_mt_prompt(r, direction, rng, cfg.stage2_tag_dropout)
+                    add_ex(u, a, f"mt_gold_{direction}", v)
+
+    for r in other_gold:
         for direction in ("to_nah", "from_nah"):
             u, a = _make_mt_prompt(r, direction, rng, cfg.stage2_tag_dropout)
             add_ex(u, a, f"mt_gold_{direction}", r["variant"])
 
-    # 2. Secular parallel_silver (OpenSLR-92 azz, AmericasNLP train, etc.), capped & balanced
-    sec_silver = [
+    for r in nci_pool[: cfg.stage2_max_nci_pairs]:
+        for direction in ("to_nah", "from_nah"):
+            u, a = _make_mt_prompt(r, direction, rng, cfg.stage2_tag_dropout)
+            add_ex(u, a, f"mt_gold_{direction}", r["variant"])
+
+    for r in fr_la_pool[: cfg.stage2_max_fr_la_pairs]:
+        for direction in ("to_nah", "from_nah"):
+            u, a = _make_mt_prompt(r, direction, rng, cfg.stage2_tag_dropout)
+            add_ex(u, a, f"mt_gold_{direction}", r["variant"])
+
+    # 2. Secular parallel_silver (Mix v2: exclude OpenSLR hesitations, cap clean OpenSLR & UI)
+    sec_silver_all = [
         r
         for r in records
         if r["tier"] == "parallel_silver" and not r["true_rel"] and r["other_text"]
     ]
-    rng.shuffle(sec_silver)
-    for idx, r in enumerate(sec_silver[: cfg.stage2_max_silver_pairs]):
+    openslr_clean: list[dict[str, Any]] = []
+    silver_prose: list[dict[str, Any]] = []
+    for r in sec_silver_all:
+        if is_ui_l10n_source(r["source"]):
+            ui_pool.append(r)
+        elif r["source"].startswith("openslr92"):
+            if not is_noisy_spoken_transcript(r):
+                openslr_clean.append(r)
+        else:
+            silver_prose.append(r)
+
+    rng.shuffle(openslr_clean)
+    rng.shuffle(silver_prose)
+    rng.shuffle(ui_pool)
+
+    silver_selected = (
+        silver_prose[: cfg.stage2_max_silver_pairs]
+        + openslr_clean[: cfg.stage2_max_openslr_clean]
+        + ui_pool[: cfg.stage2_max_ui_l10n]
+    )
+    rng.shuffle(silver_selected)
+    for idx, r in enumerate(silver_selected):
         direction = "to_nah" if idx % 2 == 0 else "from_nah"
         u, a = _make_mt_prompt(r, direction, rng, cfg.stage2_tag_dropout)
         add_ex(u, a, f"mt_silver_{direction}", r["variant"])
@@ -1179,13 +1298,135 @@ def build_eval_benchmarks(eval_holdout_dir: Path) -> dict[str, list[dict[str, st
     return benchmarks
 
 
+def build_pivot_es_sources(
+    records: list[dict[str, Any]],
+    cfg: MixConfig,
+) -> list[dict[str, Any]]:
+    """Select clean human-Nahuatl `es <-> nah` pairs for lossless ES->EN pivoting on GPU.
+
+    Never synthesizes Nahuatl: only the Spanish side is translated to English so every
+    resulting `en <-> nah` example uses 100% authentic human Nahuatl across living variants.
+    """
+    rng = random.Random(cfg.seed + 303)
+    candidates: list[dict[str, Any]] = []
+    for r in records:
+        if r["other_lang"] != "es" or not r["other_text"]:
+            continue
+        if r["tier"] not in ("parallel_gold", "parallel_silver"):
+            continue
+        if is_ui_l10n_source(r["source"]) or is_noisy_spoken_transcript(r):
+            continue
+        if r["variant"] == "nci":
+            continue
+        if not (5 <= r["nah_w"] <= 70):
+            continue
+        # Exclude rows with explicit Bible/religious names even from jw_org
+        if r["true_rel"] and RELIGIOUS_TEXT_RE.search(f"{r['nah_text']} {r['other_text']}"):
+            continue
+        candidates.append(r)
+
+    # Prioritize true secular living variants first, then non-preachy living jw_org
+    secular_c = [r for r in candidates if not r["true_rel"]]
+    soft_c = [r for r in candidates if r["true_rel"]]
+
+    by_v: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in secular_c:
+        by_v[r["variant"]].append(r)
+    for lst in by_v.values():
+        rng.shuffle(lst)
+    for r in soft_c:
+        by_v[r["variant"]].append(r)
+
+    picked: list[dict[str, Any]] = []
+    variants = sorted(by_v.keys())
+    idx = 0
+    while len(picked) < cfg.pivot_es_pairs:
+        added = False
+        for v in variants:
+            if len(picked) >= cfg.pivot_es_pairs:
+                break
+            if idx < len(by_v[v]):
+                r = by_v[v][idx]
+                picked.append(
+                    {
+                        "record_id": r["record_id"],
+                        "nah_text": r["nah_text"],
+                        "es_text": r["other_text"],
+                        "variant": r["variant"],
+                        "orthography": r["orthography"],
+                        "source": r["source"],
+                    }
+                )
+                added = True
+        if not added:
+            break
+        idx += 1
+    return picked
+
+
+def build_stage3_rl_prompts(
+    records: list[dict[str, Any]],
+    cfg: MixConfig,
+) -> list[dict[str, Any]]:
+    """Build clean held-in living-variant translation prompts for verifiable-reward GRPO/GSPO RL."""
+    rng = random.Random(cfg.seed + 404)
+    pool = [
+        r
+        for r in records
+        if r["tier"] in ("parallel_gold", "parallel_silver")
+        and not r["true_rel"]
+        and r["other_text"]
+        and r["other_lang"] in ("es", "en")
+        and not is_ui_l10n_source(r["source"])
+        and not is_noisy_spoken_transcript(r)
+        and r["variant"] != "nci"
+        and 5 <= r["nah_w"] <= 55
+    ]
+    by_v: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in pool:
+        by_v[r["variant"]].append(r)
+    for lst in by_v.values():
+        rng.shuffle(lst)
+
+    rl_rows: list[dict[str, Any]] = []
+    variants = sorted(by_v.keys())
+    idx = 0
+    # Weight 65% into-Nahuatl (our highest-leverage RL target!) + 35% from-Nahuatl
+    while len(rl_rows) < cfg.stage3_rl_pairs:
+        added = False
+        for v in variants:
+            if len(rl_rows) >= cfg.stage3_rl_pairs:
+                break
+            if idx < len(by_v[v]):
+                r = by_v[v][idx]
+                direction = "to_nah" if (len(rl_rows) % 20) < 13 else "from_nah"
+                prompt, ref = _make_mt_prompt(r, direction, rng, tag_dropout=0.20)
+                rl_rows.append(
+                    {
+                        "prompt": prompt,
+                        "reference": ref,
+                        "direction": direction,
+                        "src_lang": r["other_lang"] if direction == "to_nah" else "nah",
+                        "tgt_lang": "nah" if direction == "to_nah" else r["other_lang"],
+                        "variant": r["variant"],
+                        "orthography": r["orthography"],
+                    }
+                )
+                added = True
+        if not added:
+            break
+        idx += 1
+    rng.shuffle(rl_rows)
+    return rl_rows
+
+
 def materialize_qwen35_bundle(
     release_dir: Path,
     eval_holdout_dir: Path,
     output_dir: Path,
     cfg: MixConfig | None = None,
 ) -> dict[str, Any]:
-    """End-to-end build of Stage-1 CPT, Stage-2 SFT, Val splits, and Holdout eval JSON."""
+    """End-to-end build of Stage-1 CPT, Stage-2 SFT, Pivot, Stage-3 RL, Val, and Holdout JSON."""
     config = cfg or MixConfig()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1210,10 +1451,16 @@ def materialize_qwen35_bundle(
 
     stage1, s1_stats = build_stage1_cpt(train_records, config)
     stage2, s2_stats = build_stage2_sft(train_records, config)
+    pivot_es = build_pivot_es_sources(train_records, config)
+    rl_prompts = build_stage3_rl_prompts(train_records, config)
     val_cpt, val_sft, val_stats = build_validation_splits(dev_records, train_nah_keys, config)
 
     pl.DataFrame(stage1).write_parquet(output_dir / "stage1_cpt.parquet")
     pl.DataFrame(stage2).write_parquet(output_dir / "stage2_sft.parquet")
+    if pivot_es:
+        pl.DataFrame(pivot_es).write_parquet(output_dir / "pivot_es_source.parquet")
+    if rl_prompts:
+        pl.DataFrame(rl_prompts).write_parquet(output_dir / "stage3_rl_prompts.parquet")
     pl.DataFrame(val_cpt).write_parquet(output_dir / "val_cpt.parquet")
     pl.DataFrame(val_sft).write_parquet(output_dir / "val_sft.parquet")
     (output_dir / "eval_benchmarks.json").write_text(
@@ -1222,11 +1469,14 @@ def materialize_qwen35_bundle(
     )
 
     manifest: dict[str, Any] = {
+        "mix_version": "v2",
         "release_dir": str(release_dir),
         "train_dedup_records": len(train_records),
         "holdout_leak_removed_from_train": train_leak_removed,
         "stage1_cpt": s1_stats,
         "stage2_sft": s2_stats,
+        "pivot_es_source_rows": len(pivot_es),
+        "stage3_rl_prompt_rows": len(rl_prompts),
         "validation": val_stats,
         "benchmarks": {k: len(v) for k, v in benchmarks.items()},
     }

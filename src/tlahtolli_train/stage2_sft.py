@@ -121,6 +121,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 2: Qwen3.5-4B bf16 LoRA Secular SFT")
     parser.add_argument("--stage1-model", type=str, default="/content/checkpoints/stage1_cpt_merged")
     parser.add_argument("--train-parquet", type=Path, default=Path("/content/data/stage2_sft.parquet"))
+    parser.add_argument("--extra-sft-parquet", type=Path, default=None, help="Optional pivoted EN<->NAH parquet")
     parser.add_argument("--val-parquet", type=Path, default=Path("/content/data/val_sft.parquet"))
     parser.add_argument("--output-dir", type=Path, default=Path("/content/checkpoints/stage2_sft_lora"))
     parser.add_argument(
@@ -140,51 +141,59 @@ def main() -> None:
     parser.add_argument("--eval-steps", type=int, default=250)
     parser.add_argument("--save-steps", type=int, default=500)
     parser.add_argument("--skip-pre-val", action="store_true", default=False)
+    parser.add_argument("--full-finetuning", action="store_true", default=False)
     parser.add_argument("--skip-merge", action="store_true", default=False)
     args = parser.parse_args()
 
     t0 = time.time()
-    print(f"[stage2] Loading Stage-1 merged model {args.stage1_model} in bf16...", flush=True)
+    mode_label = "FULL bf16" if args.full_finetuning else f"bf16 rsLoRA r={args.lora_r}"
+    print(f"[stage2] Loading Stage-1 model {args.stage1_model} ({mode_label})...", flush=True)
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=args.stage1_model,
         max_seq_length=args.max_seq_length,
         dtype=torch.bfloat16,
         load_in_4bit=False,
+        full_finetuning=args.full_finetuning,
     )
 
-    target_modules = [
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "in_proj_qkv",
-        "in_proj_z",
-        "in_proj_a",
-        "in_proj_b",
-        "out_proj",
-        "gate_proj",
-        "up_proj",
-        "down_proj",
-    ]
     gc_arg: bool | str = (
         False if args.grad_ckpt == "none" else (True if args.grad_ckpt == "true" else "unsloth")
     )
-    print(
-        f"[stage2] Attaching Stage-2 bf16 rsLoRA r={args.lora_r}, alpha={args.lora_alpha}, "
-        f"grad_ckpt={gc_arg}, optim={args.optim}...",
-        flush=True,
-    )
-    model = FastLanguageModel.get_peft_model(
-        model,
-        r=args.lora_r,
-        target_modules=target_modules,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=0,
-        bias="none",
-        use_gradient_checkpointing=gc_arg,
-        random_state=3407,
-        use_rslora=True,
-    )
+    if args.full_finetuning:
+        print(f"[stage2] FULL bf16 SFT enabled (grad_ckpt={gc_arg}, optim={args.optim}, lr={args.lr})", flush=True)
+        if gc_arg is False and hasattr(model, "gradient_checkpointing_disable"):
+            model.gradient_checkpointing_disable()
+    else:
+        target_modules = [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "in_proj_qkv",
+            "in_proj_z",
+            "in_proj_a",
+            "in_proj_b",
+            "out_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ]
+        print(
+            f"[stage2] Attaching Stage-2 bf16 rsLoRA r={args.lora_r}, alpha={args.lora_alpha}, "
+            f"grad_ckpt={gc_arg}, optim={args.optim}...",
+            flush=True,
+        )
+        model = FastLanguageModel.get_peft_model(
+            model,
+            r=args.lora_r,
+            target_modules=target_modules,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0,
+            bias="none",
+            use_gradient_checkpointing=gc_arg,
+            random_state=3407,
+            use_rslora=True,
+        )
 
     for name, p in model.named_parameters():
         if "visual" in name and p.requires_grad:
@@ -194,6 +203,10 @@ def main() -> None:
     val_raw = load_dataset("parquet", data_files=str(args.val_parquet), split="train")
 
     train_list = [{"messages": m} for m in train_raw["messages"]]
+    if args.extra_sft_parquet and args.extra_sft_parquet.exists():
+        extra_raw = load_dataset("parquet", data_files=str(args.extra_sft_parquet), split="train")
+        train_list.extend({"messages": m} for m in extra_raw["messages"])
+        print(f"[stage2] Added {len(extra_raw):,} pivoted EN<->NAH SFT turns from {args.extra_sft_parquet}", flush=True)
     val_list = [{"messages": m} for m in val_raw["messages"]]
 
     if args.replay_ratio > 0:
@@ -304,14 +317,20 @@ def main() -> None:
     )
 
     if not args.skip_merge:
-        print(f"[stage2] Merging Stage-2 SFT LoRA into final bf16 at {args.merged_dir}...", flush=True)
-        args.merged_dir.mkdir(parents=True, exist_ok=True)
-        model.save_pretrained_merged(
-            str(args.merged_dir),
-            tokenizer,
-            save_method="merged_16bit",
-        )
-        print(f"[stage2] Final merged bf16 model saved to {args.merged_dir}", flush=True)
+        if args.full_finetuning:
+            print(f"[stage2] Full bf16 SFT model saved at {args.output_dir}; symlinking to {args.merged_dir}", flush=True)
+            args.merged_dir.parent.mkdir(parents=True, exist_ok=True)
+            if not (args.merged_dir.exists() or args.merged_dir.is_symlink()):
+                args.merged_dir.symlink_to(args.output_dir.resolve())
+        else:
+            print(f"[stage2] Merging Stage-2 SFT LoRA into final bf16 at {args.merged_dir}...", flush=True)
+            args.merged_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained_merged(
+                str(args.merged_dir),
+                tokenizer,
+                save_method="merged_16bit",
+            )
+            print(f"[stage2] Final merged bf16 model saved to {args.merged_dir}", flush=True)
 
 
 if __name__ == "__main__":

@@ -9,10 +9,14 @@ import polars as pl
 
 from tlahtolli_train.mix import (
     MixConfig,
+    build_pivot_es_sources,
     build_stage1_cpt,
     build_stage2_sft,
+    build_stage3_rl_prompts,
     build_validation_splits,
+    is_noisy_spoken_transcript,
     is_true_religious,
+    is_ui_l10n_source,
     load_and_dedup_split,
     materialize_qwen35_bundle,
 )
@@ -135,6 +139,41 @@ def test_is_true_religious_catches_unlabeled_bible_and_jw() -> None:
         "inpi_stories",
         "In xochitl cualli mochiua ipan milpan.",
     )
+
+
+def test_mix_v2_filters_ui_and_noisy_openslr() -> None:
+    assert is_ui_l10n_source("hf_minecraft_nah_es")
+    assert is_ui_l10n_source("opus_translatewiki")
+    assert is_ui_l10n_source("hf_pontoon_ppl")
+    assert not is_ui_l10n_source("inpi_stories")
+
+    assert is_noisy_spoken_transcript(
+        {
+            "source": "openslr92_highland_puebla_azz_es",
+            "nah_text": "Itech Egipto, i:n, i:n tamal, mahmaxaltik...",
+            "other_text": "En Egipto...",
+        }
+    )
+    assert not is_noisy_spoken_transcript(
+        {
+            "source": "openslr92_highland_puebla_azz_es",
+            "nah_text": "Kihkixtiliah tein kikwi tahsol ipan milpan",
+            "other_text": "Les quitamos las basuritas en la milpa",
+        }
+    )
+
+
+def test_pivot_and_rl_prompt_builders(tmp_path: Path) -> None:
+    train_pq = tmp_path / "train.parquet"
+    pl.DataFrame(_sample_rows()).write_parquet(train_pq)
+    records = load_and_dedup_split(train_pq)
+    cfg = MixConfig(pivot_es_pairs=10, stage3_rl_pairs=10)
+    piv = build_pivot_es_sources(records, cfg)
+    rl = build_stage3_rl_prompts(records, cfg)
+    assert len(piv) >= 1
+    assert all(p["variant"] != "nci" for p in piv)
+    assert len(rl) >= 1
+    assert rl[0]["direction"] in ("to_nah", "from_nah")
 
 
 def test_dedup_and_stage_builders(tmp_path: Path) -> None:
