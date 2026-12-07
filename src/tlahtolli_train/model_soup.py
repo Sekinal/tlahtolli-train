@@ -1,7 +1,8 @@
 """Model Souping / Weighted Checkpoint Merging (Llama 3 / OLMo-2 / Liquid LFM2.5).
 
 Averages two or more HuggingFace bf16 safetensors checkpoints trained from the same
-WSD Stable Trunk into a single merged bf16 model for zero-cost quality & stability gains.
+WSD Stable Trunk into a single merged checkpoint, preserving fp32 parameters (e.g. GDN A_log),
+non-floating buffers, tied embed_tokens/lm_head aliasing, and use_cache=True.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ def main() -> None:
     weights = args.weights if args.weights is not None else [1.0 / n] * n
     if len(weights) != n:
         raise ValueError("--weights length must match --models length")
+    if any(w < 0 for w in weights) or sum(weights) <= 0:
+        raise ValueError(f"Weights must be non-negative with positive sum, got {weights}")
     w_sum = sum(weights)
     weights = [w / w_sum for w in weights]
 
@@ -36,9 +39,18 @@ def main() -> None:
     )
     tokenizer = AutoTokenizer.from_pretrained(args.models[0])
 
+    base_sd = base_model.state_dict()
+    orig_dtypes = {k: v.dtype for k, v in base_sd.items()}
+    param_keys = {k for k, _ in base_model.named_parameters()}
     acc_sd: dict[str, torch.Tensor] = {
-        k: v.to(torch.float32) * weights[0] for k, v in base_model.state_dict().items()
+        k: (
+            v.to(torch.float32) * weights[0]
+            if (k in param_keys and v.is_floating_point())
+            else v.clone()
+        )
+        for k, v in base_sd.items()
     }
+    del base_sd
 
     for path, w in zip(args.models[1:], weights[1:], strict=True):
         print(f"[model_soup] Accumulating {path} (w={w:.4f})...", flush=True)
@@ -46,12 +58,39 @@ def main() -> None:
             path, dtype=torch.bfloat16, device_map="cpu"
         )
         sd = m.state_dict()
+        if set(sd.keys()) != set(acc_sd.keys()):
+            diff = set(acc_sd.keys()) ^ set(sd.keys())
+            raise ValueError(f"State dict key mismatch in {path}: {sorted(diff)[:10]}")
         for k, v in sd.items():
-            if k in acc_sd:
+            if v.shape != acc_sd[k].shape:
+                raise ValueError(f"Shape mismatch on {k}: {v.shape} vs {acc_sd[k].shape}")
+            if k in param_keys and v.is_floating_point():
                 acc_sd[k].add_(v.to(torch.float32), alpha=w)
         del m, sd
 
-    final_sd = {k: v.to(torch.bfloat16).contiguous() for k, v in acc_sd.items()}
+    final_sd: dict[str, torch.Tensor] = {}
+    for k in list(acc_sd.keys()):
+        t = acc_sd.pop(k).to(orig_dtypes[k]).contiguous()
+        if t.is_floating_point() and not torch.isfinite(t).all():
+            raise ValueError(f"Non-finite values in souped tensor {k}")
+        final_sd[k] = t
+
+    text_cfg = (
+        base_model.config.get_text_config()
+        if hasattr(base_model.config, "get_text_config")
+        else base_model.config
+    )
+    if (
+        getattr(text_cfg, "tie_word_embeddings", False)
+        and "lm_head.weight" in final_sd
+        and "model.language_model.embed_tokens.weight" in final_sd
+    ):
+        final_sd["lm_head.weight"] = final_sd["model.language_model.embed_tokens.weight"]
+
+    base_model.config.use_cache = True
+    if hasattr(text_cfg, "use_cache"):
+        text_cfg.use_cache = True
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
     base_model.save_pretrained(str(args.output_dir), state_dict=final_sd, safe_serialization=True)
     tokenizer.save_pretrained(str(args.output_dir))

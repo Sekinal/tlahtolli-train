@@ -1,24 +1,61 @@
-"""Frontier Blackwell Ultra (B300 / B200) kernel, precision, and optimizer engine for Qwen3.5.
+"""Frontier Blackwell (B200 / B300) kernel, precision, and optimizer engine for Qwen3.5.
 
-Verified on 1x NVIDIA B300 SXM6 AC (268.6 GiB HBM3e, sm_103, PyTorch 2.12+cu130, Triton 3.9.0):
-  - H200 bf16 baseline:                                13,100 tok/s (  331 TF)
-  - B300 HF bf16 eager:                                19,628 tok/s (  496 TF, 199.4 GiB)
-  - + LigerFusedLinearCrossEntropy (248k vocab):       19,821 tok/s (  501 TF, 147.7 GiB)
-  - + per-layer torch.compile:                         29,429 tok/s (  743 TF, 138.6 GiB)
-  - + TorchAO MXFP8 (tcgen05 1x32 w/ HP islands):      34,739 tok/s (  878 TF, 163.5 GiB)
-  - + FLA 0.6.1 Triton causal_conv1d + rms_norm_gated: 42,726 tok/s (1,079 TF, 151.5 GiB)
-  - + PyTorch 2.12 native torch.optim.Muon (2D mats):  -0.32 NLL (-28% PPL) vs AdamW 3e-5
+Verified on NVIDIA B300 / B200 (PyTorch 2.12+cu130, Triton 3.9.0, TorchAO 0.18.0, FLA 0.6.1):
+  - FLA 0.6.1 Triton 3.9 GDN2 + Triton causal_conv1d + fused rms_norm_gated (24 GDN layers)
+  - TorchAO MXFP8 (tcgen05 1x32) w/ high-precision bf16/fp32 islands
+  - Per-layer torch.compile + LigerFusedLinearCrossEntropyLoss
+  - Native PyTorch 2.12 torch.optim.Muon (2D hidden matrices) + fused AdamW
+  - FP32 master weights (eliminates bf16 sub-ULP underflow & dead weight decay during cooldown/SFT)
+  - Tied-weight & fp32-buffer preserving HF safetensors export with use_cache=True
 """
 
 from __future__ import annotations
 
-import contextlib
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
-import torch
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch
+    from torch import nn
+
+PrecisionMode = Literal["mxfp8", "fp8", "bf16"]
+OptimizerMode = Literal["muon", "adamw"]
+ScheduleMode = Literal["wsd", "cosine"]
+
+QWEN35_TEXT_LINEAR_TARGETS: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_a",
+    "in_proj_b",
+    "out_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
+
+@dataclass(slots=True)
+class FusedLossOutput:
+    """Zero-allocation loss container for fused linear cross-entropy forward passes."""
+
+    loss: Any
+
+
+def freeze_visual_parameters(model: nn.Module) -> int:
+    """Freeze vision encoder parameters so text CPT/SFT never perturbs visual weights."""
+    frozen = 0
+    for name, p in model.named_parameters():
+        if "visual" in name and p.requires_grad:
+            p.requires_grad = False
+            frozen += p.numel()
+    return frozen
 
 
 def is_mxfp8_candidate(mod: nn.Module, fqn: str, n_layers: int) -> bool:
@@ -28,6 +65,8 @@ def is_mxfp8_candidate(mod: nn.Module, fqn: str, n_layers: int) -> bool:
     keeping `visual`, `embed_tokens`, `lm_head`, first & last decoder layers, narrow GDN
     gate projections (`in_proj_a`, `in_proj_b`), norms, conv1d, and `A_log`/`dt_bias` in bf16/fp32.
     """
+    from torch import nn
+
     if not isinstance(mod, nn.Linear):
         return False
     if "language_model.layers." not in fqn:
@@ -41,19 +80,22 @@ def is_mxfp8_candidate(mod: nn.Module, fqn: str, n_layers: int) -> bool:
         return False
     if mod.in_features < 256 or mod.out_features < 256:
         return False
-    return not (mod.in_features % 32 != 0 or mod.out_features % 32 != 0)
+    return mod.in_features % 32 == 0 and mod.out_features % 32 == 0
 
 
 def patch_qwen35_frontier_kernels(
     model: nn.Module,
     *,
-    precision: str = "mxfp8",
+    precision: PrecisionMode = "mxfp8",
     use_compile: bool = True,
     use_fla_conv: bool = True,
     use_fla_norm: bool = True,
     use_liger_ce: bool = True,
 ) -> dict[str, Any]:
-    """Apply verified frontier B300 optimizations to a Qwen3_5ForConditionalGeneration model."""
+    """Apply verified frontier Blackwell optimizations to Qwen3_5ForConditionalGeneration."""
+    import torch
+    import torch._dynamo
+
     info: dict[str, Any] = {
         "precision": precision,
         "use_compile": use_compile,
@@ -61,18 +103,9 @@ def patch_qwen35_frontier_kernels(
         "use_fla_norm": False,
         "use_liger_ce": False,
         "quantized_linears": 0,
-        "frozen_visual_params": 0,
+        "frozen_visual_params": freeze_visual_parameters(model),
     }
 
-    # 1. Freeze vision encoder so text CPT/SFT never perturbs multimodal weights
-    frozen_vis = 0
-    for name, p in model.named_parameters():
-        if "visual" in name and p.requires_grad:
-            p.requires_grad = False
-            frozen_vis += p.numel()
-    info["frozen_visual_params"] = frozen_vis
-
-    # 2. Wire FLA 0.6.1 Triton 3.9 causal_conv1d + fused rms_norm_gated across all 24 GDN layers
     if use_fla_conv:
         from fla.modules.causal_conv1d import causal_conv1d as fla_causal_conv1d
         from transformers.models.qwen3_5 import modeling_qwen3_5 as mq
@@ -82,7 +115,7 @@ def patch_qwen35_frontier_kernels(
             weight: torch.Tensor,
             bias: torch.Tensor | None = None,
             activation: str | None = None,
-            **kwargs: Any,
+            **_kwargs: Any,
         ) -> torch.Tensor:
             out, _ = fla_causal_conv1d(
                 x.transpose(1, 2).contiguous(),
@@ -105,7 +138,9 @@ def patch_qwen35_frontier_kernels(
             if hasattr(layer, "linear_attn") and hasattr(layer.linear_attn, "norm"):
                 nm = layer.linear_attn.norm
 
-                def _make_fast_norm(mod: nn.Module) -> Any:
+                def _make_fast_norm(
+                    mod: nn.Module,
+                ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
                     def _fast_norm(hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
                         return fla_rms_norm_gated(
                             hidden_states,
@@ -123,50 +158,40 @@ def patch_qwen35_frontier_kernels(
         info["use_fla_norm"] = norm_count > 0
         info["patched_gdn_norms"] = norm_count
 
-    # 3. Apply Blackwell native MXFP8 (tcgen05 1x32) or Float8 with high-precision islands
     n_layers = len(layers)
+    q_count = 0
+
+    def _quant_filter(mod: nn.Module, fqn: str) -> bool:
+        nonlocal q_count
+        ok = is_mxfp8_candidate(mod, fqn, n_layers)
+        if ok:
+            q_count += 1
+        return ok
+
     if precision == "mxfp8":
         from torchao.prototype.moe_training.config import MXFP8TrainingOpConfig
         from torchao.quantization import quantize_
 
-        q_count = 0
-
-        def _filt(mod: nn.Module, fqn: str) -> bool:
-            nonlocal q_count
-            ok = is_mxfp8_candidate(mod, fqn, n_layers)
-            if ok:
-                q_count += 1
-            return ok
-
-        quantize_(model, MXFP8TrainingOpConfig(), filter_fn=_filt)
+        quantize_(model, MXFP8TrainingOpConfig(), filter_fn=_quant_filter)
         info["quantized_linears"] = q_count
     elif precision == "fp8":
         from torchao.float8 import Float8LinearConfig, convert_to_float8_training
 
-        q_count = 0
-
-        def _filt_fp8(mod: nn.Module, fqn: str) -> bool:
-            nonlocal q_count
-            ok = is_mxfp8_candidate(mod, fqn, n_layers)
-            if ok:
-                q_count += 1
-            return ok
-
         convert_to_float8_training(
             model,
             config=Float8LinearConfig.from_recipe_name("tensorwise"),
-            module_filter_fn=_filt_fp8,
+            module_filter_fn=_quant_filter,
         )
         info["quantized_linears"] = q_count
     elif precision != "bf16":
         raise ValueError(f"Unsupported precision={precision!r}; choose 'mxfp8', 'fp8', or 'bf16'")
 
-    # 4. Per-layer torch.compile (eliminates VLM graph breaks, cuts ~70 GiB VRAM, +46% tok/s)
     if use_compile:
+        # Accommodate up to 4 SFT length buckets x 2 mask regimes without hitting default limit=8
+        torch._dynamo.config.cache_size_limit = 32
         for i, layer in enumerate(layers):
             layers[i] = torch.compile(layer, mode="default")
 
-    # 5. LigerFusedLinearCrossEntropyLoss (eliminates 51.7 GiB [B*T, 248320] logit allocation)
     if use_liger_ce:
         from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
 
@@ -196,7 +221,7 @@ def patch_qwen35_frontier_kernels(
             shift_hidden = hidden[:, :-1, :].contiguous().view(-1, hidden.size(-1))
             shift_labels = labels[:, 1:].contiguous().view(-1)
             loss = flce(model.lm_head.weight, shift_hidden, shift_labels)
-            return type("FusedLossOutput", (), {"loss": loss})()
+            return FusedLossOutput(loss=loss)
 
         model.forward = _fast_forward
         model._orig_unfused_forward = orig_forward
@@ -205,44 +230,147 @@ def patch_qwen35_frontier_kernels(
     return info
 
 
+class FP32MasterOptimizer:
+    """Thin FP32 master-weight wrapper around Muon + AdamW for bf16/MXFP8 model parameters.
+
+    Eliminates bf16 sub-ULP underflow (half-ULP ~1.2e-4 at |w|~0.03) and dead weight decay
+    during low-LR SFT and WSD cooldown while keeping forward/backward in native bf16/MXFP8.
+    """
+
+    def __init__(
+        self,
+        optimizers: list[Any],
+        base_lrs: list[tuple[Any, int, float]],
+        master_pairs: list[tuple[nn.Parameter, nn.Parameter]],
+    ) -> None:
+        self.optimizers = optimizers
+        self.base_lrs = base_lrs
+        # List of (model_param_bf16_or_fp32, master_param_fp32); aliased if already fp32
+        self.master_pairs = master_pairs
+
+    def set_lr_multiplier(self, mult: float) -> None:
+        for opt, grp_idx, base_lr in self.base_lrs:
+            opt.param_groups[grp_idx]["lr"] = base_lr * mult
+
+    def zero_grad(self) -> None:
+        for model_p, master_p in self.master_pairs:
+            model_p.grad = None
+            master_p.grad = None
+
+    def step(self, max_grad_norm: float = 1.0) -> float:
+        """Copy bf16 grads -> fp32 masters, clip in fp32, step optimizers, sync back to model."""
+        import torch
+
+        active_masters: list[nn.Parameter] = []
+        for model_p, master_p in self.master_pairs:
+            if model_p.grad is None:
+                master_p.grad = None
+                continue
+            if model_p is not master_p:
+                master_p.grad = _unwrap_raw_payload(model_p.grad).to(dtype=torch.float32)
+            active_masters.append(master_p)
+
+        grad_norm = 0.0
+        if active_masters:
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(active_masters, max_grad_norm).item()
+            )
+
+        for opt in self.optimizers:
+            opt.step()
+
+        with torch.no_grad():
+            for model_p, master_p in self.master_pairs:
+                if model_p is not master_p:
+                    # Handle TorchAO MXFP8 wrapper subclasses whose payload lives on ._data/.elem
+                    target = model_p.data
+                    if hasattr(target, "_data") and isinstance(target._data, torch.Tensor):
+                        target._data.copy_(master_p.data.to(dtype=target._data.dtype))
+                    elif hasattr(target, "elem") and isinstance(target.elem, torch.Tensor):
+                        target.elem.copy_(master_p.data.to(dtype=target.elem.dtype))
+                    else:
+                        target.copy_(master_p.data.to(dtype=target.dtype))
+                model_p.grad = None
+                master_p.grad = None
+
+        return grad_norm
+
+
+def _unwrap_raw_payload(tensor: torch.Tensor) -> torch.Tensor:
+    """Return the underlying plain tensor payload of a TorchAO training tensor subclass."""
+    import torch
+
+    t = tensor.detach()
+    if type(t) is torch.Tensor:
+        return t
+    if hasattr(t, "_data") and isinstance(t._data, torch.Tensor):
+        return t._data
+    if hasattr(t, "elem") and isinstance(t.elem, torch.Tensor):
+        return t.elem
+    if hasattr(t, "tensor_impl") and isinstance(t.tensor_impl, torch.Tensor):
+        return t.tensor_impl
+    if hasattr(t, "dequantize"):
+        return t.dequantize()
+    if hasattr(t, "__tensor_flatten__"):
+        attr_names, _ = t.__tensor_flatten__()
+        if len(attr_names) == 1:
+            inner = getattr(t, attr_names[0])
+            if isinstance(inner, torch.Tensor):
+                return inner
+    raise TypeError(f"Unsupported tensor subclass {type(t)} with shape {tuple(t.shape)}")
+
+
 def build_frontier_optimizers(
     model: nn.Module,
     *,
-    optimizer: str = "muon",
+    optimizer: OptimizerMode = "muon",
     lr: float = 1.5e-4,
     adam_lr: float = 4.0e-5,
     embed_lr: float = 2.0e-5,
     weight_decay: float = 0.01,
     muon_momentum: float = 0.95,
     muon_ns_steps: int = 5,
-) -> tuple[
-    list[torch.optim.Optimizer], list[tuple[torch.optim.Optimizer, int, float]], dict[str, int]
-]:
-    """Build Muon (2D hidden matrices) + fused AdamW (embeddings/1D/norms) or pure fused AdamW."""
+    fp32_master_weights: bool = True,
+) -> tuple[FP32MasterOptimizer, dict[str, int]]:
+    """Build Muon (2D hidden matrices) + fused AdamW (embed/1D/norms) with FP32 master weights."""
+    import torch
+    from torch import nn
+
     muon_params: list[nn.Parameter] = []
     adam_body_decay: list[nn.Parameter] = []
     adam_body_nodecay: list[nn.Parameter] = []
     adam_embed: list[nn.Parameter] = []
+    master_pairs: list[tuple[nn.Parameter, nn.Parameter]] = []
 
+    seen_param_ids: set[int] = set()
     for name, p in model.named_parameters():
-        if not p.requires_grad:
+        if not p.requires_grad or id(p) in seen_param_ids:
             continue
+        seen_param_ids.add(id(p))
+
+        if fp32_master_weights and p.dtype != torch.float32:
+            raw = _unwrap_raw_payload(p)
+            master_p = nn.Parameter(raw.to(dtype=torch.float32).clone().contiguous())
+        else:
+            master_p = p
+        master_pairs.append((p, master_p))
+
         if "embed_tokens" in name or "lm_head" in name:
-            adam_embed.append(p)
+            adam_embed.append(master_p)
         elif (
             optimizer == "muon"
-            and p.ndim == 2
+            and master_p.ndim == 2
             and "language_model.layers." in name
-            and min(p.shape) >= 64
+            and min(master_p.shape) >= 64
         ):
-            muon_params.append(p)
-        elif p.ndim >= 2 and "norm" not in name.lower():
-            adam_body_decay.append(p)
+            muon_params.append(master_p)
+        elif master_p.ndim >= 2 and "norm" not in name.lower():
+            adam_body_decay.append(master_p)
         else:
-            adam_body_nodecay.append(p)
+            adam_body_nodecay.append(master_p)
 
-    optimizers: list[torch.optim.Optimizer] = []
-    base_lrs: list[tuple[torch.optim.Optimizer, int, float]] = []
+    optimizers: list[Any] = []
+    base_lrs: list[tuple[Any, int, float]] = []
 
     if optimizer == "muon" and muon_params:
         opt_muon = torch.optim.Muon(
@@ -269,7 +397,8 @@ def build_frontier_optimizers(
         adam_groups.append({"params": adam_embed, "lr": embed_lr, "weight_decay": 0.0})
 
     if adam_groups:
-        opt_adam = torch.optim.AdamW(adam_groups, betas=(0.9, 0.95), eps=1e-8, fused=True)
+        use_fused = any(p.is_cuda for grp in adam_groups for p in grp["params"])
+        opt_adam = torch.optim.AdamW(adam_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
         optimizers.append(opt_adam)
         for idx, grp in enumerate(adam_groups):
             base_lrs.append((opt_adam, idx, float(grp["lr"])))
@@ -280,15 +409,29 @@ def build_frontier_optimizers(
         "adam_body_params": sum(p.numel() for p in adam_body_decay)
         + sum(p.numel() for p in adam_body_nodecay),
         "adam_embed_params": sum(p.numel() for p in adam_embed),
+        "fp32_master_weights": int(fp32_master_weights),
     }
-    return optimizers, base_lrs, counts
+    return FP32MasterOptimizer(optimizers, base_lrs, master_pairs), counts
+
+
+def compute_wsd_decay_start(
+    total_steps: int,
+    *,
+    warmup_frac: float = 0.04,
+    decay_frac: float = 0.15,
+) -> int:
+    """Single source of truth for WSD cooldown start step (0-indexed step boundary)."""
+    total_steps = max(1, total_steps)
+    warmup_steps = max(1, round(total_steps * warmup_frac))
+    decay_steps = max(1, round(total_steps * decay_frac))
+    return max(warmup_steps, total_steps - decay_steps)
 
 
 def lr_schedule_multiplier(
     step: int,
     total_steps: int,
     *,
-    schedule: str = "wsd",
+    schedule: ScheduleMode = "wsd",
     warmup_frac: float = 0.04,
     decay_frac: float = 0.15,
     min_ratio: float = 0.10,
@@ -300,12 +443,12 @@ def lr_schedule_multiplier(
         return (step + 1) / warmup_steps
 
     if schedule == "wsd":
-        decay_steps = max(1, round(total_steps * decay_frac))
-        decay_start = max(warmup_steps, total_steps - decay_steps)
+        decay_start = compute_wsd_decay_start(
+            total_steps, warmup_frac=warmup_frac, decay_frac=decay_frac
+        )
         if step < decay_start:
             return 1.0
         prog = min(1.0, (step - decay_start) / max(1, total_steps - decay_start))
-        # Smooth cosine decay over the final decay_frac of training
         return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     if schedule == "cosine":
@@ -315,22 +458,21 @@ def lr_schedule_multiplier(
     raise ValueError(f"Unknown schedule={schedule!r}; choose 'wsd' or 'cosine'")
 
 
-def _unwrap_to_plain_bf16(tensor: torch.Tensor) -> torch.Tensor:
-    """Convert any TorchAO MXFP8/Float8 training tensor subclass to a standard bf16 torch.Tensor."""
-    t = tensor.detach()
-    # Unwrap TorchAO MXFP8/Float8 training tensor subclasses back to plain bf16 tensors
+def _unwrap_to_plain_cpu(tensor: torch.Tensor) -> torch.Tensor:
+    """Unwrap any TorchAO tensor subclass to plain CPU tensor, preserving fp32 & non-float."""
+    import torch
+
+    t = _unwrap_raw_payload(tensor)
     if type(t) is not torch.Tensor:
-        if hasattr(t, "dequantize"):
-            with contextlib.suppress(Exception):
-                t = t.dequantize()
-        if type(t) is not torch.Tensor and hasattr(t, "_data"):
-            t = t._data
-        if type(t) is not torch.Tensor and hasattr(t, "tensor_impl"):
-            t = t.tensor_impl
-        if type(t) is not torch.Tensor:
-            t = torch.Tensor._make_subclass(torch.Tensor, t)
-    # Materialize plain contiguous bf16 CPU tensor for clean safetensors serialization
-    return t.to(dtype=torch.bfloat16, device="cpu").contiguous()
+        raise TypeError(f"Failed to unwrap tensor subclass {type(t)} shape={tuple(t.shape)}")
+    if not t.is_floating_point():
+        return t.to(device="cpu").contiguous()
+    # Preserve fp32 (e.g. GDN A_log) and bf16; cast exotic/fp8 dtypes to bf16
+    out_dtype = t.dtype if t.dtype in (torch.bfloat16, torch.float32) else torch.bfloat16
+    out = t.to(dtype=out_dtype, device="cpu").contiguous()
+    if not torch.isfinite(out).all():
+        raise ValueError(f"Non-finite values detected while saving tensor shape={tuple(out.shape)}")
+    return out
 
 
 def save_clean_bf16_checkpoint(
@@ -338,23 +480,50 @@ def save_clean_bf16_checkpoint(
     tokenizer: Any,
     out_dir: Path | str,
 ) -> Path:
-    """Save a standard HF bf16 safetensors checkpoint (no _orig_mod or TorchAO wrappers)."""
+    """Save a standard HF bf16 safetensors checkpoint preserving tied weights, fp32, & use_cache."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     raw_sd = model.state_dict()
-    clean_sd: dict[str, torch.Tensor] = {}
-    for k, v in raw_sd.items():
-        clean_k = k.replace("._orig_mod.", ".")
-        if clean_k.startswith("_orig_mod."):
-            clean_k = clean_k[len("_orig_mod.") :]
-        clean_sd[clean_k] = _unwrap_to_plain_bf16(v)
+    clean_sd: dict[str, Any] = {}
+    seen_storage: dict[tuple[Any, ...], Any] = {}
 
-    # Restore tied lm_head/embed_tokens cleanly if needed while saving via HF safe_serialization
-    model.save_pretrained(
-        str(out_path),
-        state_dict=clean_sd,
-        safe_serialization=True,
+    for k, v in raw_sd.items():
+        clean_k = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        raw_base = _unwrap_raw_payload(v)
+        sig = (
+            raw_base.untyped_storage().data_ptr(),
+            raw_base.storage_offset(),
+            tuple(v.shape),
+            tuple(v.stride()),
+            v.dtype,
+        )
+        if sig not in seen_storage:
+            seen_storage[sig] = _unwrap_to_plain_cpu(v)
+        clean_sd[clean_k] = seen_storage[sig]
+
+    # Restore use_cache=True in exported config.json so inference/eval runs cached!
+    orig_use_cache = getattr(model.config, "use_cache", None)
+    text_cfg = (
+        model.config.get_text_config()
+        if hasattr(model.config, "get_text_config")
+        else model.config
     )
+    orig_text_use_cache = getattr(text_cfg, "use_cache", None)
+    try:
+        model.config.use_cache = True
+        if hasattr(text_cfg, "use_cache"):
+            text_cfg.use_cache = True
+        model.save_pretrained(
+            str(out_path),
+            state_dict=clean_sd,
+            safe_serialization=True,
+        )
+    finally:
+        if orig_use_cache is not None:
+            model.config.use_cache = orig_use_cache
+        if orig_text_use_cache is not None:
+            text_cfg.use_cache = orig_text_use_cache
+
     tokenizer.save_pretrained(str(out_path))
     return out_path

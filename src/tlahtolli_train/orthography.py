@@ -34,12 +34,16 @@ _SALTILLO_GLYPHS_RE = re.compile(r"[Ꞌꞌʼʔ]")
 
 # Diagnostic patterns for orthography detection (evaluated case-insensitively on tokens).
 _MACRON_RE = re.compile(r"[āēīōĀĒĪŌ]")
-_ACK_TRAD_RE = re.compile(r"(?:qu[ei]|hu[aeio]|cu[aeio]|(?:^|[aeio])uh\b|tz|z|c[ei])", re.I)
-_INALI_CORE_RE = re.compile(r"(?:\b|[^a-z])(?:[a-z]*(?:kw|ts|w[aeio]|[aeio]w|k)[a-z]*)", re.I)
+_ACK_TRAD_RE = re.compile(
+    r"(?:qu[ei]|hu[aeio]|cu[aeio]|(?:^|[aeio])uh\b|tz|z|c[ei])", re.IGNORECASE
+)
+_INALI_CORE_RE = re.compile(
+    r"(?:\b|[^a-z])(?:[a-z]*(?:kw|ts|w[aeio]|[aeio]w|k)[a-z]*)", re.IGNORECASE
+)
 # Saltillo as `h` (not preceded by `c`, not followed by `u` as in `hu`)
-_INALI_H_SALTILLO_RE = re.compile(r"(?<=[aeioāēīō])h(?![u])", re.I)
+_INALI_H_SALTILLO_RE = re.compile(r"(?<=[aeioāēīō])h(?![u])", re.IGNORECASE)
 # Saltillo as `j` (post-vocalic coda/intervocalic `j` in SEP, e.g. ijkuak, tlajtolli, tekitij)
-_SEP_J_SALTILLO_RE = re.compile(r"(?<=[aeio])j(?=[bcdfghklmnpqrstvwxyz]|\b)", re.I)
+_SEP_J_SALTILLO_RE = re.compile(r"(?<=[aeio])j(?=[bcdfghklmnpqrstvwxyz]|\b)", re.IGNORECASE)
 
 _MACRON_TRANS = str.maketrans("āēīōĀĒĪŌ", "aeioAEIO")
 
@@ -110,26 +114,25 @@ def detect_orthography(text: str) -> OrthographyReport:
 
 
 def inali_to_sep(text: str) -> str:
-    """Convert canonical INALI text to SEP by mapping saltillo `h` -> `j`.
+    """Convert canonical INALI text to SEP by mapping post-vocalic saltillo `h` -> `j`.
 
-    Preserves `ch` intact (since `h` in `ch` is part of the affricate, not a saltillo).
+    Preserves `ch` intact and leaves word-initial Spanish loanword `h` (e.g., `hora`,
+    `hermano`) untouched so only genuine Nahuatl post-vocalic saltillos become `j`.
     """
-    out: list[str] = []
-    n = len(text)
-    for i, ch in enumerate(text):
-        prev = text[i - 1] if i > 0 else ""
-        if ch in ("h", "H") and prev.lower() != "c":
-            out.append("J" if ch == "H" else "j")
-        else:
-            out.append(ch)
-        if i + 1 == n:
-            break
-    return "".join(out)
+    return re.sub(
+        r"(?<=[aeioAEIOāēīōĀĒĪŌ])([hH])(?![uU])",
+        lambda m: "J" if m.group(1) == "H" else "j",
+        text,
+    )
 
 
 def sep_to_inali(text: str) -> str:
-    """Convert canonical SEP text to INALI by mapping saltillo `j` -> `h`."""
-    return "".join("H" if ch == "J" else ("h" if ch == "j" else ch) for ch in text)
+    """Convert canonical SEP text to INALI by mapping post-vocalic saltillo `j` -> `h`."""
+    return re.sub(
+        r"(?<=[aeioAEIOāēīōĀĒĪŌ])([jJ])(?=[bcdfghklmnpqrstvwxyzBCDFGHKLMNPQRSTVWXYZ]|\b)",
+        lambda m: "H" if m.group(1) == "J" else "h",
+        text,
+    )
 
 
 def _match_case(template: str, replacement: str) -> str:
@@ -140,11 +143,20 @@ def _match_case(template: str, replacement: str) -> str:
     return replacement
 
 
+def _protect_ch(m: re.Match[str]) -> str:
+    c, h = m.group(1), m.group(2)
+    if c.isupper() and h.isupper():
+        return "\x03"
+    if c.isupper():
+        return "\x02"
+    return "\x01"
+
+
 def _traditional_word_to_inali(word: str, *, keep_macrons: bool = False) -> str:
     """Convert a single Traditional/ACK/SEP Nahuatl token into canonical INALI.
 
     Rules follow standard Nahuatl grapheme-to-phoneme correspondences while keeping
-    `ch` and `tl` strictly intact.
+    `ch` and `tl` strictly intact (including ALL-CAPS `CH`).
     """
     if not keep_macrons:
         word = strip_macrons(word)
@@ -160,36 +172,48 @@ def _traditional_word_to_inali(word: str, *, keep_macrons: bool = False) -> str:
         word,
     )
 
-    # Protect `ch` using a sentinel so `c` rules never corrupt it.
-    word = re.sub(r"([cC])([hH])", lambda m: "\x01" if m.group(1).islower() else "\x02", word)
+    # Protect `ch` / `Ch` / `CH` using sentinels so `c` rules never corrupt it.
+    word = re.sub(r"([cC])([hH])", _protect_ch, word)
 
-    # Labiovelars & glides: `cu`+V -> `kw`, `hu`+V -> `w`, `uh`+(C|$) -> `w`, `uc`+(C|$) -> `kw`
-    word = re.sub(r"(cu)(?=[aeioāēīō])", lambda m: _match_case(m.group(1), "kw"), word, flags=re.I)
-    word = re.sub(r"(hu)(?=[aeioāēīō])", lambda m: _match_case(m.group(1), "w"), word, flags=re.I)
+    # Labiovelars & glides: `cu`+V -> `kw`, colonial `qu`+[ao] -> `kw`, `hu`+V -> `w`,
+    # `uh`+(C|$) -> `w`, `uc`+(C|$) -> `kw`
     word = re.sub(
-        r"(uh)(?=[bcdfghklmnpqrstvwxyz\x01\x02]|$)",
+        r"(cu)(?=[aeioāēīō])", lambda m: _match_case(m.group(1), "kw"), word, flags=re.IGNORECASE
+    )
+    word = re.sub(
+        r"(qu)(?=[aoāō])", lambda m: _match_case(m.group(1), "kw"), word, flags=re.IGNORECASE
+    )
+    word = re.sub(
+        r"(hu)(?=[aeioāēīō])", lambda m: _match_case(m.group(1), "w"), word, flags=re.IGNORECASE
+    )
+    word = re.sub(
+        r"(uh)(?=[bcdfghklmnpqrstvwxyz\x01\x02\x03]|$)",
         lambda m: _match_case(m.group(1), "w"),
         word,
-        flags=re.I,
+        flags=re.IGNORECASE,
     )
     word = re.sub(
-        r"(uc)(?=[bcdfghklmnpqrstvwxyz\x01\x02]|$)",
+        r"(uc)(?=[bcdfghklmnpqrstvwxyz\x01\x02\x03]|$)",
         lambda m: _match_case(m.group(1), "kw"),
         word,
-        flags=re.I,
+        flags=re.IGNORECASE,
     )
 
-    # Velar /k/: `qu` before e/i -> `k`, remaining `c` before a/o/u/consonant/end -> `k`
-    word = re.sub(r"(qu)(?=[eiēī])", lambda m: _match_case(m.group(1), "k"), word, flags=re.I)
-    word = re.sub(r"(c)(?=[eiēī])", lambda m: _match_case(m.group(1), "s"), word, flags=re.I)
-    word = re.sub(r"(c)", lambda m: _match_case(m.group(1), "k"), word, flags=re.I)
+    # Velar /k/: `qu` before e/i -> `k`, remaining `c` before e/i -> `s`, other `c` -> `k`
+    word = re.sub(
+        r"(qu)(?=[eiēī])", lambda m: _match_case(m.group(1), "k"), word, flags=re.IGNORECASE
+    )
+    word = re.sub(
+        r"(c)(?=[eiēī])", lambda m: _match_case(m.group(1), "s"), word, flags=re.IGNORECASE
+    )
+    word = re.sub(r"(c)", lambda m: _match_case(m.group(1), "k"), word, flags=re.IGNORECASE)
 
     # Sibilants & affricates: `tz` -> `ts`, `z` -> `s`
-    word = re.sub(r"(tz)", lambda m: _match_case(m.group(1), "ts"), word, flags=re.I)
-    word = re.sub(r"(z)", lambda m: _match_case(m.group(1), "s"), word, flags=re.I)
+    word = re.sub(r"(tz)", lambda m: _match_case(m.group(1), "ts"), word, flags=re.IGNORECASE)
+    word = re.sub(r"(z)", lambda m: _match_case(m.group(1), "s"), word, flags=re.IGNORECASE)
 
-    # Restore protected `ch`
-    return word.replace("\x01", "ch").replace("\x02", "Ch")
+    # Restore protected `ch` / `Ch` / `CH`
+    return word.replace("\x01", "ch").replace("\x02", "Ch").replace("\x03", "CH")
 
 
 def to_inali(text: str, *, keep_macrons: bool = False) -> str:
@@ -226,6 +250,11 @@ def convert_orthography(
         "supported deterministic targets are 'inali' and 'sep'."
     )
     raise ValueError(msg)
+
+
+def to_inali_norm(text: str) -> str:
+    """Single source of truth for INALI-normalized evaluation & RL reward comparison."""
+    return to_inali(text, keep_macrons=False).lower()
 
 
 def dedup_key(text: str) -> str:

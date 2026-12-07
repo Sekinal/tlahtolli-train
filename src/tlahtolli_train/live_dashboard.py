@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.server
 import json
 import re
@@ -283,12 +284,10 @@ def parse_log(path: Path) -> dict[str, object]:
             continue
         mv = VAL_RE.search(ln)
         if mv:
-            try:
+            with contextlib.suppress(ValueError, TypeError):
                 d = json.loads(mv.group(1))
                 d.setdefault("step", 0)
                 vals.append(d)
-            except Exception:
-                pass
             continue
         msv = SFT_VAL_RE.search(ln)
         if msv:
@@ -296,10 +295,15 @@ def parse_log(path: Path) -> dict[str, object]:
     return {"steps": steps, "vals": vals, "tail": lines[-30:]}
 
 
+class _ThreadingTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def make_handler(log_dir: Path) -> type[http.server.BaseHTTPRequestHandler]:
     class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args: object) -> None:
-            return
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            _ = (format, args)
 
         def do_GET(self) -> None:
             if self.path.startswith("/api/state"):
@@ -344,8 +348,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=40000)
     args = parser.parse_args()
 
-    socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.TCPServer(("0.0.0.0", args.port), make_handler(args.log_dir)) as httpd:
+    with _ThreadingTCPServer(("0.0.0.0", args.port), make_handler(args.log_dir)) as httpd:
         print(f"Live dashboard listening on 0.0.0.0:{args.port}", flush=True)
         httpd.serve_forever()
 
