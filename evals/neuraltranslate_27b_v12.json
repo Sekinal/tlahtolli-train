@@ -1,0 +1,371 @@
+{
+  "model": "Thermostatic/neuraltranslate-27b-mt-nah-es-v1.2",
+  "elapsed_sec": 475.6,
+  "mean_dev_nah_to_es": 26.91,
+  "mean_test_nah_to_es": 27.41,
+  "benchmarks": {
+    "americasnlp2021_dev_nah_to_es": {
+      "n": 150,
+      "chrfpp": 23.49,
+      "chrfpp_inali": 23.49,
+      "bleu": 6.0,
+      "samples": [
+        {
+          "src": "quipiya ce xochitla amo nochi yolpaquiztli ihuan mahuiltilztli, zan na nechyolpactia.",
+          "ref": "Tener un jardín no es todo diversión y juegos, pero yo lo disfruto.",
+          "pred": "tiene un jardín donde no hay alegría ni risa, sino sólo tranquilidad."
+        },
+        {
+          "src": "Tlahuel nimoxicozquia tlan nicmatizquia quimacaqueh tomintzin.",
+          "ref": "Me enfadaría saber que habían financiado la corporación.",
+          "pred": "No estaría yo tan triste si tuviese dinero."
+        },
+        {
+          "src": "Nicchia inin problema mitzmaca yancuic entusiasmo",
+          "ref": "Espero que este problema te haya dado un nuevo entusiasmo.",
+          "pred": "Este problema te dará un nuevo entusiasmo."
+        },
+        {
+          "src": "tiquilihqueh nochin tlen nihin tequitl",
+          "ref": "Le dijimos a todo el mundo todo acerca del asunto.",
+          "pred": "le delegamos todo el trabajo."
+        },
+        {
+          "src": "yehhua amo quiilih xamoquepazquia o amo",
+          "ref": "Ella no mencionó si iba a regresar o no.",
+          "pred": "el no le dijo que se fuera a casa,"
+        }
+      ]
+    },
+    "bouquet_dev_azz_to_es": {
+      "n": 150,
+      "chrfpp": 28.88,
+      "chrfpp_inali": 28.88,
+      "bleu": 11.11,
+      "samples": [
+        {
+          "src": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "\"Los capitanes de los \"mahshis\" se pelean entre sí.\""
+        },
+        {
+          "src": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "En Egipto siempre se dan arroz y palmas."
+        },
+        {
+          "src": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "La gente del Levante, también, está enojada porque se les quiere imponer la sedición."
+        },
+        {
+          "src": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "Con ellos vamos a golpear a los que no son dignos de ejércitos:"
+        },
+        {
+          "src": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "El aire está enrarecido aunque sea de día."
+        }
+      ]
+    },
+    "bouquet_dev_nhe_to_es": {
+      "n": 150,
+      "chrfpp": 25.41,
+      "chrfpp_inali": 25.41,
+      "bleu": 6.81,
+      "samples": [
+        {
+          "src": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "Se acostumbra hacer en estas fiestas el plato de la \"dolma\", que consiste en hojas de parra rellenas de arroz y carne, y que se entierran en el suelo para que se cuezan."
+        },
+        {
+          "src": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "En Egipto, por ejemplo, se da muy bien el arroz y las frutas."
+        },
+        {
+          "src": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "En la costa de Levante, no lejos de aquí, hay una gran laguna."
+        },
+        {
+          "src": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "Con las manos bien limpias, se procede a la preparación de los alimentos:"
+        },
+        {
+          "src": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "Es necesario tener un registro de asistencia donde se indique la presencia de los alumnos en cada una de las 10 sesiones."
+        }
+      ]
+    },
+    "bouquet_dev_nlv_to_es": {
+      "n": 150,
+      "chrfpp": 29.84,
+      "chrfpp_inali": 29.84,
+      "bleu": 9.72,
+      "samples": [
+        {
+          "src": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "ref": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "pred": "La gastritis se cura con la sábila."
+        },
+        {
+          "src": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "ref": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "pred": "En Egipto, siembran arroz y maíz."
+        },
+        {
+          "src": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "ref": "En el Levante, también se suelen rellenar con carne.",
+          "pred": "Se encuentra en la zona de Levante, también lo llaman ‘hongo de carne’."
+        },
+        {
+          "src": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "ref": "Métodos para deshacerse de la energía negativa:",
+          "pred": "Se puede curar la mala alfarería:"
+        },
+        {
+          "src": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "ref": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "pred": "Tomamos los trenes cada diez minutos."
+        }
+      ]
+    },
+    "americasnlp2021_dev_es_to_nah": {
+      "n": 150,
+      "chrfpp": 12.0,
+      "chrfpp_inali": 12.62,
+      "bleu": 2.7,
+      "samples": [
+        {
+          "src": "Tener un jardín no es todo diversión y juegos, pero yo lo disfruto.",
+          "ref": "quipiya ce xochitla amo nochi yolpaquiztli ihuan mahuiltilztli, zan na nechyolpactia.",
+          "pred": "No es todo diversión y juegos, pero lo disfruto."
+        },
+        {
+          "src": "Me enfadaría saber que habían financiado la corporación.",
+          "ref": "Tlahuel nimoxicozquia tlan nicmatizquia quimacaqueh tomintzin.",
+          "pred": "Estaría enojado si supiera que habían financiado a la corporación."
+        },
+        {
+          "src": "Espero que este problema te haya dado un nuevo entusiasmo.",
+          "ref": "Nicchia inin problema mitzmaca yancuic entusiasmo",
+          "pred": "Espero que este problema te haya dado un nuevo entusiasmo."
+        },
+        {
+          "src": "Le dijimos a todo el mundo todo acerca del asunto.",
+          "ref": "tiquilihqueh nochin tlen nihin tequitl",
+          "pred": "Nosotros le dimos a todo el mundo, todo acerca del asunto."
+        },
+        {
+          "src": "Ella no mencionó si iba a regresar o no.",
+          "ref": "yehhua amo quiilih xamoquepazquia o amo",
+          "pred": "Ella no dijo si iba a volver o no."
+        }
+      ]
+    },
+    "bouquet_dev_es_to_azz": {
+      "n": 150,
+      "chrfpp": 13.98,
+      "chrfpp_inali": 14.38,
+      "bleu": 4.94,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "\"In tachijchiutakualmej de \"\"mahshi\"\" mopapataj liuis de se tal a okse.\"",
+          "pred": "Las recetas de los “dolmas” varían mucho de un país a otro."
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Ne Egipto nochipa moijtitemitiaj ka arroz uan xiutakualmej.",
+          "pred": "En Egipto, normalmente se rellenan con arroz y verduras."
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Ne chin Levante, no ijkon moijtitemitiaj ka nakat.",
+          "pred": "En el Levante, también se suelen rellenar con carne."
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Tanemililmej ten ika tikajchiuas in amo kualimej ejekamej:",
+          "pred": "Métodos para deshacerse de la energía negativa:"
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Nejnemi tech in ejekat maski 10 minutos in tonal.",
+          "pred": "Traduce al náhuatl:"
+        }
+      ]
+    },
+    "bouquet_dev_es_to_nhe": {
+      "n": 150,
+      "chrfpp": 10.68,
+      "chrfpp_inali": 11.39,
+      "bleu": 3.82,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "Kenihkatsa mochiwa ni tlakwalli mahshi \"dolma\" mopatla sesen tlaltokayoh.",
+          "pred": "Las recetas de los “dolmas” varían mucho de un país a otro."
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Kanpa Egipto, ipanimah iihtiko kintlaliah arros wan kwatlalkayoh.",
+          "pred": "En Egipto, normalmente se rellenan con arroz y verduras."
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Kanpa Levante, nohkia iihtiko kintlaliah nakatl.",
+          "pred": "En el Levante, también se suelen rellenar con carne."
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Tepaktli ika mokixtis axkwalli tetonilistli:",
+          "pred": "Métodos para deshacerse de la energía negativa:"
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Moneki tinehnemis kanpa axtleno onka ipan 10 pilkawil ipan se tonal.",
+          "pred": "Traduce al náhuatl:"
+        }
+      ]
+    },
+    "bouquet_dev_es_to_nlv": {
+      "n": 150,
+      "chrfpp": 11.01,
+      "chrfpp_inali": 11.62,
+      "bleu": 3.28,
+      "samples": [
+        {
+          "src": "Las recetas de mahshi “dolma” varían mucho de un país a otro.",
+          "ref": "Tlakualtlahkuilolistli ika mashi “dolma” san tlatlamantli onkah newian weyialtepeyoh.",
+          "pred": "Las recetas de los “dolmas” varían mucho de un país a otro."
+        },
+        {
+          "src": "En Egipto, normalmente se rellenan con arroz y verduras.",
+          "ref": "Ompa Egipto, kemanti kitlaliliah arroz iwan tlaltlakilotl.",
+          "pred": "En Egipto, normalmente se rellenan con arroz y verduras."
+        },
+        {
+          "src": "En el Levante, también se suelen rellenar con carne.",
+          "ref": "Kanin Levante, noihki kitemitiah ika nakatl.",
+          "pred": "En el Levante, también se suelen rellenar con carne."
+        },
+        {
+          "src": "Métodos para deshacerse de la energía negativa:",
+          "ref": "Ken kualtis sekimokixtilis amo kualli ehekachikawalistli:",
+          "pred": "Métodos para deshacerse de la energía negativa:"
+        },
+        {
+          "src": "Caminar al aire libre por lo menos 10 minutos al día.",
+          "ref": "Tinehnemitin kallah kanah 10 minutoh mohmostlah.",
+          "pred": "Traduce al náhuatl:"
+        }
+      ]
+    },
+    "bouquet_test_azz_to_es": {
+      "n": 300,
+      "chrfpp": 29.47,
+      "chrfpp_inali": 29.47,
+      "bleu": 11.29,
+      "samples": [
+        {
+          "src": "\"Tiueli tikchiuas nenken se pasta \"\"Pastitsio\"\" ka se salsa nitokay bechamel.\"",
+          "ref": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "pred": "\"Puedes hacer una pasta llamada 'Pastitsio’ con una salsa que se llama ‘bechamel’.\""
+        },
+        {
+          "src": "Nochi ten tikmonekiltia yej pasta, nakat tatetek, xonakat, leche, harina uan ta tikneki se piotet.",
+          "ref": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "pred": "Con todos los ingredientes a mano, como pasta, carne, pollo, leche, harina, etc., se necesita un buen cocinero."
+        },
+        {
+          "src": "Tsoyoni in nakat tatetek ka in xonakat, xkixti uan xtali nepakatsin se tepitsin.",
+          "ref": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "pred": "El tallo de la planta de chayóte se tiende sobre el suelo, se hace un hoyo en la tierra y se cubre con un poco de tierra."
+        },
+        {
+          "src": "Xikmolonti in pasta uan xikajchiua den tekol kuak yo yetos ya.",
+          "ref": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "pred": "Revuélve la pasta y déjala hasta que se enharine."
+        },
+        {
+          "src": "Xichiua in salsa bechamel nemachtsin uan kuak seseyas pantalili in piotet.",
+          "ref": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "pred": "Prepara una salsa bechamel con tus manos y rellena los plátanos."
+        }
+      ]
+    },
+    "bouquet_test_nhe_to_es": {
+      "n": 300,
+      "chrfpp": 24.29,
+      "chrfpp_inali": 24.29,
+      "bleu": 7.59,
+      "samples": [
+        {
+          "src": "Amo ohwi tichiwas pasta tlakwalli keh \"Pastitsio\" ika bechamel.",
+          "ref": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "pred": "No es igual al pastel de pasta que conocemos como \"Pastitsio\" con bechamel."
+        },
+        {
+          "src": "Nochi tlen moneki eli pasta tlakwalli, nakatl tlen tehtekitok, xonakatl, lechi, harina wan, tlah tikneki se, tekistli.",
+          "ref": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "pred": "Todo lo que se necesita para hacer pasta de muro, carne picada, cebolla, ajo, harina de maíz, si se quiere, y manteca."
+        },
+        {
+          "src": "Xitsoyoni nakatl tlen tehtekitok ika xonakatl wan xikawa kentsi.",
+          "ref": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "pred": "Si uno tiene susto y se corta uno la cabeza con una espada, se le sieta la cabeza."
+        },
+        {
+          "src": "Ximoloni pasta wan xikixti kanpa titl kema kwali itstos.",
+          "ref": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "pred": "Revuélve la pasta y sácala de la lumbre cuando ya esté cocida."
+        },
+        {
+          "src": "Ika malwili xikwalchihchiwa bechamel wan xitlalili tekistli kema mosesewis.",
+          "ref": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "pred": "Engruesa la salsa bechamel con la harina y agrega el queso rallado."
+        }
+      ]
+    },
+    "bouquet_test_nlv_to_es": {
+      "n": 300,
+      "chrfpp": 28.48,
+      "chrfpp_inali": 28.48,
+      "bleu": 9.21,
+      "samples": [
+        {
+          "src": "Kualtis tikchiwas amo owih tlakuialli pasta kiliah “Pastitsio” ika bechamel.",
+          "ref": "Puedes hacer fácilmente pasta al “Pastitsio” con bechamel.",
+          "pred": "Se puede comer, no se tira, se hace pasta de pipián con bechamel."
+        },
+        {
+          "src": "San tiknehnekis yen pasta, nakatl tlakuechilli, xonakatl, leche, harina iwan, tla tiknekis, se tekuistli.",
+          "ref": "Todo lo que necesitas es pasta, carne picada, cebolla, leche, harina y, si quieres, un huevo.",
+          "pred": "Si te gusta, puedes comerla en pasta, con carne de pollo, hongos, leche, harina y si te gusta, una chuleta de pollo."
+        },
+        {
+          "src": "Xiktzoyoni nakatl tlakuechilli iwan xonakatl iwan nepatzin xikonkawa se kawtzintli.",
+          "ref": "Saltea la carne picada con la cebolla y colócala a un lado por el momento.",
+          "pred": "Tuesta carne de pollo con chile cuaresmeño y cebolla, y un poco de epazote."
+        },
+        {
+          "src": "Xikposoni pasta iwan xikixti itech tlitl ihkuak yikualli kahki.",
+          "ref": "Hierve la pasta y retírala del fuego en cuanto esté lista.",
+          "pred": "Pon la pasta en el fuego y retírala cuando esté cocida."
+        },
+        {
+          "src": "Xikchiwa yen molli bechamel san kualli iwan xiktlalili yen tekuistli ihkuak yoseseyak.",
+          "ref": "Prepara la salsa bechamel cuidadosamente e incorpora el huevo cuando se haya enfriado.",
+          "pred": "Prepara una salsa bechamel bien suave y úntala entre las rebanadas de pan."
+        }
+      ]
+    }
+  }
+}
