@@ -312,7 +312,6 @@ def attach_neftune_hook(model: Any, alpha: float) -> Any:
 
 
 @torch.inference_mode()
-@torch.compiler.disable
 def eval_sft_val(
     model: Any,
     val_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
@@ -321,17 +320,18 @@ def eval_sft_val(
     model.eval()
     tot_loss = 0.0
     tot_n = 0
-    for x, y, m in val_batches:
-        x = x.to("cuda", non_blocking=True)
-        y = y.to("cuda", non_blocking=True)
-        m = m.to("cuda", non_blocking=True)
-        out = model.model(input_ids=x, attention_mask=m, use_cache=False)
-        loss = compute_sample_balanced_sft_loss(
-            out[0], model.lm_head.weight, y, loss_type="ce", sample_balanced=True
-        )
-        n_valid = int(((y[:, 1:] != -100).sum(dim=1) > 0).sum().item())
-        tot_loss += float(loss.item()) * n_valid
-        tot_n += n_valid
+    with torch.compiler.set_stance("force_eager"):
+        for x, y, m in val_batches:
+            x = x.to("cuda", non_blocking=True)
+            y = y.to("cuda", non_blocking=True)
+            m = m.to("cuda", non_blocking=True)
+            out = model.model(input_ids=x, attention_mask=m, use_cache=False)
+            loss = compute_sample_balanced_sft_loss(
+                out[0], model.lm_head.weight, y, loss_type="ce", sample_balanced=True
+            )
+            n_valid = int(((y[:, 1:] != -100).sum(dim=1) > 0).sum().item())
+            tot_loss += float(loss.item()) * n_valid
+            tot_n += n_valid
     model.train()
     torch.cuda.empty_cache()
     return round(tot_loss / max(1, tot_n), 4)

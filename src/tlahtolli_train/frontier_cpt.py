@@ -309,8 +309,30 @@ def prepare_annealing_tokens(
 
 
 @torch.inference_mode()
-@torch.compiler.disable
 def eval_nll_buckets(
+    model: Any,
+    tokenizer: Any,
+    val_parquet: Path,
+    benchmarks_json: Path | None = None,
+    *,
+    max_seq_length: int = 2048,
+    max_per_bucket: int = 250,
+    eval_batch_size: int = 16,
+) -> dict[str, float]:
+    """Compute per-bucket Nahuatl NLL/PPL + ES/EN retention probes via Liger FLCE."""
+    with torch.compiler.set_stance("force_eager"):
+        return _eval_nll_buckets_impl(
+            model,
+            tokenizer,
+            val_parquet,
+            benchmarks_json,
+            max_seq_length=max_seq_length,
+            max_per_bucket=max_per_bucket,
+            eval_batch_size=eval_batch_size,
+        )
+
+
+def _eval_nll_buckets_impl(
     model: Any,
     tokenizer: Any,
     val_parquet: Path,
