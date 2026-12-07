@@ -145,6 +145,16 @@ def evaluate_suite(
                         add_special_tokens=False,
                     ).to("cuda")
                 in_len = int(enc["input_ids"].shape[1])
+                eos_arg: int | list[int] | None = text_tok.eos_token_id
+                if use_qwen4_enc:
+                    raw_eos = [
+                        text_tok.eos_token_id,
+                        text_tok.convert_tokens_to_ids("<|im_end|>"),
+                        text_tok.convert_tokens_to_ids("<|endoftext|>"),
+                    ]
+                    valid_eos = sorted({int(x) for x in raw_eos if isinstance(x, int) and x >= 0})
+                    if valid_eos:
+                        eos_arg = valid_eos
                 with torch.inference_mode():
                     out = model.generate(
                         **enc,
@@ -152,7 +162,7 @@ def evaluate_suite(
                         do_sample=False,
                         use_cache=True,
                         pad_token_id=text_tok.pad_token_id,
-                        eos_token_id=text_tok.eos_token_id,
+                        eos_token_id=eos_arg,
                     )
                 gen_ids = out[:, in_len:]
                 decoded = text_tok.batch_decode(gen_ids, skip_special_tokens=True)
