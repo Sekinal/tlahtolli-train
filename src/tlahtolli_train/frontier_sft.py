@@ -193,9 +193,10 @@ def build_bucketed_batches(
     pad_id: int,
     *,
     bs_scale: float = 1.0,
+    drop_last: bool = True,
     seed: int = 3407,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Group examples into fixed compiled buckets (128/256/512/1024), 1 turn/row (ZERO bleed!)."""
+    """Group examples into exact compiled buckets (128/256/512/1024), 1 turn/row (ZERO bleed!)."""
     rng = random.Random(seed)
     by_bucket: dict[int, list[tuple[list[int], list[int]]]] = {blen: [] for blen, _ in _BUCKETS}
     for ids, lbl in examples:
@@ -218,12 +219,11 @@ def build_bucketed_batches(
         bs = max(4, round(base_bs * bs_scale))
         for i in range(0, len(grp), bs):
             chunk = grp[i : i + bs]
-            if len(chunk) < 2:
+            if drop_last and len(chunk) < bs:
                 continue
-            cur_bs = len(chunk)
-            x = torch.full((cur_bs, blen), pad_id, dtype=torch.long)
-            y = torch.full((cur_bs, blen), -100, dtype=torch.long)
-            m = torch.zeros((cur_bs, blen), dtype=torch.long)
+            x = torch.full((bs, blen), pad_id, dtype=torch.long)
+            y = torch.full((bs, blen), -100, dtype=torch.long)
+            m = torch.zeros((bs, blen), dtype=torch.long)
             for row_i, (ids, lbl) in enumerate(chunk):
                 ln = len(ids)
                 x[row_i, :ln] = torch.tensor(ids, dtype=torch.long)
@@ -283,6 +283,10 @@ def compute_sample_balanced_sft_loss(
             # ICLR 2026 Dynamic Fine-Tuning: L = stopgrad(p_theta) * (-log p_theta)
             prob = torch.exp(-nll).detach()
             per_tok = prob * nll
+        elif loss_type == "dft_smooth":
+            # Rare-morpheme-safe DFT: 0.15 floor keeps rare roots while cutting noise 6.7x
+            prob = torch.exp(-nll).detach()
+            per_tok = (0.15 + 0.85 * prob) * nll
         else:
             per_tok = nll
         total_loss = total_loss + (per_tok * tok_weights[start:end]).sum()
@@ -324,10 +328,11 @@ def eval_sft_val(
         loss = compute_sample_balanced_sft_loss(
             out[0], model.lm_head.weight, y, loss_type="ce", sample_balanced=True
         )
-        bs = x.size(0)
-        tot_loss += float(loss.item()) * bs
-        tot_n += bs
+        n_valid = int(((y[:, 1:] != -100).sum(dim=1) > 0).sum().item())
+        tot_loss += float(loss.item()) * n_valid
+        tot_n += n_valid
     model.train()
+    torch.cuda.empty_cache()
     return round(tot_loss / max(1, tot_n), 4)
 
 
@@ -348,7 +353,7 @@ def main() -> None:
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--polish-epochs", type=float, default=0.25)
     parser.add_argument("--replay-token-ratio", type=float, default=0.10)
-    parser.add_argument("--loss-type", choices=["dft", "ce"], default="ce")
+    parser.add_argument("--loss-type", choices=["dft", "dft_smooth", "ce"], default="ce")
     parser.add_argument(
         "--no-sample-balanced", dest="sample_balanced", action="store_false", default=True
     )
@@ -416,7 +421,10 @@ def main() -> None:
         "messages"
     ].to_list()
     val_examples, _ = tokenize_sft_examples(val_msgs, tokenizer, max_seq_len=args.max_seq_length)
-    val_batches = build_bucketed_batches(val_examples, pad_id, bs_scale=0.5, seed=args.seed)
+    # Match exact training bucket shapes (zero extra torch.compile recompilations!)
+    val_batches = build_bucketed_batches(
+        val_examples, pad_id, bs_scale=args.bs_scale, drop_last=False, seed=args.seed
+    )
 
     # Build Phase-2A batches + optional Phase-2B gold living-variant polish batches
     main_batches = build_bucketed_batches(

@@ -168,9 +168,7 @@ def prepare_packed_tokens(
         if cache_dir is not None
         else None
     )
-    replay_cache = (
-        cache_dir / f"replay_es_en_r{r_tag}.parquet" if cache_dir is not None else None
-    )
+    replay_cache = cache_dir / f"replay_es_en_r{r_tag}.parquet" if cache_dir is not None else None
 
     replay_rows: list[dict[str, Any]] = []
     if replay_cache is not None and replay_cache.exists():
@@ -388,6 +386,7 @@ def eval_nll_buckets(
     metrics["nah_all_nll"] = round(nah_nll, 4)
     metrics["nah_all_ppl"] = round(math.exp(min(nah_nll, 20.0)), 2)
     model.train()
+    torch.cuda.empty_cache()
     return metrics
 
 

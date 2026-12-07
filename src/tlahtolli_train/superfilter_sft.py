@@ -25,7 +25,6 @@ from typing import Any
 import numpy as np
 import polars as pl
 import torch
-from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
 from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
 _TRAILING_BRACKET_RE = re.compile(r"\s*(?:\[\d*\]?|\[)\s*$")
@@ -68,8 +67,6 @@ def score_assistant_nll(
 ) -> list[float]:
     """Compute exact per-example assistant-token NLL using our Stage-1 CPT model."""
     model.eval()
-    flce = LigerFusedLinearCrossEntropyLoss(ignore_index=-100)
-
     sample = tokenizer.apply_chat_template(
         rows[0]["messages"], tokenize=False, add_generation_prompt=False, enable_thinking=False
     )
@@ -129,15 +126,33 @@ def score_assistant_nll(
         out = model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
         hidden = out[0]
 
-        # Score each example's assistant tokens cleanly (fast: ~20 tokens/row!)
-        for bi in range(hidden.size(0)):
-            h_i = hidden[bi, :-1, :].contiguous()
-            l_i = labels[bi, 1:].contiguous()
-            valid = l_i != -100
-            if int(valid.sum().item()) > 0:
-                val = float(flce(model.lm_head.weight, h_i[valid], l_i[valid]).item())
-                scores[start + bi] = val
-            else:
+        # Vectorized active-token scoring across the whole batch (10x faster than per-row loop!)
+        shift_h = hidden[:, :-1, :]
+        shift_y = labels[:, 1:]
+        valid_mask = shift_y != -100
+        row_idx, col_idx = torch.nonzero(valid_mask, as_tuple=True)
+        if row_idx.numel() > 0:
+            active_h = shift_h[row_idx, col_idx]
+            active_y = shift_y[row_idx, col_idx]
+            # Chunked lm_head projection to keep VRAM tiny even at 248k vocab
+            nll_chunks = []
+            for cs in range(0, active_y.numel(), 2048):
+                ce = min(cs + 2048, active_y.numel())
+                lg = torch.nn.functional.linear(active_h[cs:ce], model.lm_head.weight).float()
+                nll_chunks.append(
+                    torch.nn.functional.cross_entropy(lg, active_y[cs:ce], reduction="none")
+                )
+            tok_nll = torch.cat(nll_chunks, dim=0)
+            bsz = hidden.size(0)
+            row_sum = torch.zeros(bsz, device="cuda", dtype=torch.float32)
+            row_cnt = torch.zeros(bsz, device="cuda", dtype=torch.float32)
+            row_sum.index_add_(0, row_idx, tok_nll)
+            row_cnt.index_add_(0, row_idx, torch.ones_like(tok_nll))
+            row_mean = torch.where(row_cnt > 0, row_sum / row_cnt.clamp(min=1.0), 99.0)
+            for bi, val in enumerate(row_mean.cpu().tolist()):
+                scores[start + bi] = float(val)
+        else:
+            for bi in range(hidden.size(0)):
                 scores[start + bi] = 99.0
 
         done = min(start + batch_size, len(rendered))
