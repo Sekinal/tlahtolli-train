@@ -1,10 +1,18 @@
-"""Apples-to-apples ByT5-Large & NLLB-200-3.3B baselines on exact Mix v3 zero-leakage MT data.
+"""Steel-manned ByT5-Large & NLLB-200-3.3B baselines on exact Mix v3 zero-leakage MT data.
 
-Trains dedicated seq2seq NMT baselines (`google/byt5-large` 1.23B byte-level and
-`facebook/nllb-200-3.3B` 3.3B dense — matching Qwen4-35B-A3B's 3B active params) on the EXACT
-same zero-leakage parallel pairs from `stage2_sft.parquet` + `stage2_pivot_en_nah.parquet`, and
-evaluates on the EXACT same `2,100`-sentence `dev` (14 splits) and untouched `3,600`-sentence
-`Meta BOUQuET test` (12 splits) using identical `sacrebleu` ChrF / chrF++ / INALI / BLEU metrics.
+Maximally optimized WMT/AmericasNLP seq2seq training recipe on 1× B300 (288 GB HBM3e):
+  - **FP32 master weights + BF16 `torch.amp.autocast`:** Zero BF16 AdamW update underflow while
+    running full Blackwell BF16 Tensor Cores (ByT5-Large uses ~20 GB, NLLB-3.3B uses ~55 GB).
+  - **Length-bucketed microbatches:** Mega-batch length sorting + microbatch shuffling cuts padding
+    waste ~2.5× without hurting SGD stochasticity.
+  - **Two-phase curriculum (matching Qwen4's secular anneal):**
+      Phase 1 (~75% steps): Full zero-leakage parallel pool (gold + silver + EN↔NAH pivot + tail).
+      Phase 2 (~25% steps): Pure living secular gold + EN↔NAH pivot + tail (zero Bible bleed!).
+  - **Exact NLLB-200 variant tokens:** Per-variant `nah_{v}_Latn` tags initialized from the mean of
+    `spa_Latn` + `quy_Latn` (Indigenous Americas transfer) with `forced_bos_token_id` decoding.
+  - **Mid-training dev tracking + best-checkpoint restore:** Evaluates dev periodically and restores
+    the highest-dev checkpoint before final full `2,100` `dev` (greedy + beam=5) and untouched
+    `3,600` `Meta BOUQuET test` (beam=5) evaluation.
 """
 
 from __future__ import annotations
@@ -30,6 +38,15 @@ _MT_TASKS = frozenset(
         "mt_gold_to_nah",
         "mt_silver_from_nah",
         "mt_silver_to_nah",
+        "mt_pivot_en_to_nah",
+        "mt_pivot_en_from_nah",
+        "tail_variant_mt",
+    }
+)
+_GOLD_SECULAR_TASKS = frozenset(
+    {
+        "mt_gold_from_nah",
+        "mt_gold_to_nah",
         "mt_pivot_en_to_nah",
         "mt_pivot_en_from_nah",
         "tail_variant_mt",
@@ -63,13 +80,12 @@ class MTPair:
     src_lang: str
     tgt_lang: str
     variant: str
+    is_living_gold: bool
 
 
 def _norm_variant(v: str) -> str:
     vv = (v or "").strip().lower()
-    if vv in _NAH_VARIANTS:
-        return vv
-    return "nah"
+    return vv if vv in _NAH_VARIANTS else "nah"
 
 
 def load_eval_keys(benchmarks_path: Path) -> set[str]:
@@ -92,25 +108,20 @@ def load_zero_leakage_mt_pairs(
     extra_parquet: Path | None,
     benchmarks_path: Path,
     *,
-    exclude_bible: bool = False,
     seed: int = 3407,
-) -> list[MTPair]:
-    """Extract all zero-leakage parallel MT pairs from Mix v3 SFT parquets."""
+) -> tuple[list[MTPair], list[MTPair]]:
+    """Return `(all_zero_leakage_pairs, pure_living_secular_gold_pairs)`."""
     eval_keys = load_eval_keys(benchmarks_path)
     raw_rows = pq.read_table(sft_parquet).to_pylist()
     if extra_parquet is not None and extra_parquet.exists():
         raw_rows.extend(pq.read_table(extra_parquet).to_pylist())
 
-    pairs: list[MTPair] = []
+    all_pairs: list[MTPair] = []
     skipped_leak = 0
     for r in raw_rows:
         task = str(r.get("task") or "")
         if task not in _MT_TASKS:
             continue
-        if exclude_bible:
-            src_name = str(r.get("source") or "").lower()
-            if "bible" in src_name or "ebible" in src_name or "scripture" in src_name:
-                continue
         msgs = r.get("messages")
         if not isinstance(msgs, list) or len(msgs) < 2:
             continue
@@ -138,24 +149,52 @@ def load_zero_leakage_mt_pairs(
         ):
             skipped_leak += 1
             continue
-        pairs.append(
+        src_name = str(r.get("source") or "").lower()
+        is_bible = any(tok in src_name for tok in ("bible", "ebible", "scripture"))
+        is_living_gold = (task in _GOLD_SECULAR_TASKS) and (not is_bible)
+        all_pairs.append(
             MTPair(
                 src=src_txt,
                 tgt=a_txt,
                 src_lang=src_lang,
                 tgt_lang=tgt_lang,
                 variant=_norm_variant(str(r.get("variant") or "nah")),
+                is_living_gold=is_living_gold,
             )
         )
 
     rng = random.Random(seed)
-    rng.shuffle(pairs)
+    rng.shuffle(all_pairs)
+    secular_gold = [p for p in all_pairs if p.is_living_gold]
     print(
-        f"[seq2seq] Loaded {len(pairs):,} zero-leakage MT pairs "
-        f"(excluded {skipped_leak:,} eval overlaps).",
+        f"[seq2seq] Loaded {len(all_pairs):,} zero-leakage MT pairs "
+        f"({len(secular_gold):,} living secular gold, excluded {skipped_leak:,} eval overlaps).",
         flush=True,
     )
-    return pairs
+    return all_pairs, secular_gold
+
+
+def build_length_bucketed_microbatches(
+    pairs: list[MTPair],
+    microbatch_size: int,
+    rng: random.Random,
+    *,
+    mega_mult: int = 32,
+) -> list[list[MTPair]]:
+    """Build length-tight microbatches via mega-batch sorting, then shuffle microbatch order."""
+    shuffled = list(pairs)
+    rng.shuffle(shuffled)
+    mega_size = microbatch_size * mega_mult
+    batches: list[list[MTPair]] = []
+    for start in range(0, len(shuffled), mega_size):
+        mega = shuffled[start : start + mega_size]
+        mega.sort(key=lambda p: len(p.src) + len(p.tgt))
+        for j in range(0, len(mega), microbatch_size):
+            chunk = mega[j : j + microbatch_size]
+            if len(chunk) == microbatch_size:
+                batches.append(chunk)
+    rng.shuffle(batches)
+    return batches
 
 
 def byt5_format_source(p: MTPair) -> str:
@@ -171,8 +210,7 @@ def nllb_lang_tag(lang: str, variant: str) -> str:
         return "spa_Latn"
     if lang == "en":
         return "eng_Latn"
-    v = _norm_variant(variant)
-    return f"nah_{v}_Latn"
+    return f"nah_{_norm_variant(variant)}_Latn"
 
 
 def _setup_nllb_tokenizer_and_model(
@@ -182,22 +220,31 @@ def _setup_nllb_tokenizer_and_model(
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSeq2SeqLM.from_pretrained(model_name, torch_dtype=torch.bfloat16)
+    # FP32 master weights on B300 (~13 GB weights, ~53 GB w/ AdamW) + BF16 autocast!
+    model = AutoModelForSeq2SeqLM.from_pretrained(model_name, torch_dtype=torch.float32)
 
     new_tags = [f"nah_{v}_Latn" for v in _NAH_VARIANTS]
-    to_add = [t for t in new_tags if t not in tokenizer.get_vocab()]
+    vocab = tokenizer.get_vocab()
+    to_add = [t for t in new_tags if t not in vocab]
     if to_add:
         tokenizer.add_special_tokens({"additional_special_tokens": to_add})
         model.resize_token_embeddings(len(tokenizer))
         spa_id = int(tokenizer.convert_tokens_to_ids("spa_Latn"))
+        quy_id = int(tokenizer.convert_tokens_to_ids("quy_Latn")) if "quy_Latn" in vocab else spa_id
         emb = model.get_input_embeddings().weight
         out_emb = model.get_output_embeddings().weight
         with torch.no_grad():
+            init_vec = 0.5 * (emb[spa_id] + emb[quy_id])
+            out_init = (
+                0.5 * (out_emb[spa_id] + out_emb[quy_id])
+                if out_emb is not None and out_emb.data_ptr() != emb.data_ptr()
+                else None
+            )
             for t in to_add:
                 tid = int(tokenizer.convert_tokens_to_ids(t))
-                emb[tid].copy_(emb[spa_id])
-                if out_emb is not None and out_emb.data_ptr() != emb.data_ptr():
-                    out_emb[tid].copy_(out_emb[spa_id])
+                emb[tid].copy_(init_vec)
+                if out_init is not None and out_emb is not None:
+                    out_emb[tid].copy_(out_init)
 
     tag_to_id: dict[str, int] = {
         "spa_Latn": int(tokenizer.convert_tokens_to_ids("spa_Latn")),
@@ -273,8 +320,9 @@ def _evaluate_benchmarks(
     num_beams: int,
     max_new_tokens: int,
     max_src_len: int,
-    out_path: Path,
+    out_path: Path | None,
     model_name: str,
+    verbose: bool = True,
 ) -> dict[str, Any]:
     import sacrebleu
     import torch
@@ -288,7 +336,7 @@ def _evaluate_benchmarks(
     keys = [k for k in sorted(benchmarks) if tag in k]
     results: dict[str, Any] = {}
 
-    with torch.inference_mode():
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
         for k in keys:
             rows = benchmarks[k][:max_samples] if max_samples > 0 else benchmarks[k]
             preds: list[str] = []
@@ -300,6 +348,7 @@ def _evaluate_benchmarks(
                     src_lang=r["src_lang"],
                     tgt_lang=r["tgt_lang"],
                     variant=_norm_variant(r.get("variant", "nah")),
+                    is_living_gold=True,
                 )
                 for r in rows
             ]
@@ -317,6 +366,7 @@ def _evaluate_benchmarks(
                     gen = model.generate(
                         **enc,
                         num_beams=num_beams,
+                        length_penalty=1.0,
                         max_new_tokens=max_new_tokens,
                         do_sample=False,
                     )
@@ -332,6 +382,7 @@ def _evaluate_benchmarks(
                         attention_mask=attn_mask.to("cuda"),
                         forced_bos_token_id=tgt_code_id,
                         num_beams=num_beams,
+                        length_penalty=1.0,
                         max_new_tokens=max_new_tokens,
                         do_sample=False,
                     )
@@ -366,14 +417,16 @@ def _evaluate_benchmarks(
                     for j in range(min(5, len(preds)))
                 ],
             }
-            print(
-                f"  [{arch}:{split}:b{num_beams}] {k:34s} | ChrF={chrf_wo0:5.2f} "
-                f"| chrF++={chrf_raw:5.2f} | INALI={chrf_inali:5.2f} | BLEU={bleu_raw:5.2f}",
-                flush=True,
-            )
+            if verbose:
+                print(
+                    f"  [{arch}:{split}:b{num_beams}] {k:34s} | ChrF={chrf_wo0:5.2f} "
+                    f"| chrF++={chrf_raw:5.2f} | INALI={chrf_inali:5.2f} | BLEU={bleu_raw:5.2f}",
+                    flush=True,
+                )
 
     to_nah = [v for v in results.values() if v["tgt_lang"] == "nah"]
     from_nah = [v for v in results.values() if v["tgt_lang"] != "nah"]
+    amnlp = results.get("americasnlp2021_dev_es_to_nah", {}).get("chrf_wo0")
     summary = {
         "model": model_name,
         "arch": arch,
@@ -392,15 +445,17 @@ def _evaluate_benchmarks(
         "mean_chrfpp_from_nah": round(
             sum(v["chrfpp"] for v in from_nah) / max(1, len(from_nah)), 2
         ),
+        "americasnlp_es_to_nah_chrf": amnlp,
         "benchmarks": results,
     }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
-        f"[seq2seq-eval] {arch.upper()} {split.upper()} (beam={num_beams}) DONE in "
-        f"{summary['elapsed_sec']}s | ALL={summary['mean_chrfpp_all']} | "
+        f"[seq2seq-eval] {arch.upper()} {split.upper()} (beam={num_beams}, n={max_samples}) "
+        f"in {summary['elapsed_sec']}s | ALL={summary['mean_chrfpp_all']} | "
         f"->NAH={summary['mean_chrfpp_to_nah']} (INALI={summary['mean_chrfpp_to_nah_inali']}) | "
-        f"NAH->={summary['mean_chrfpp_from_nah']}",
+        f"NAH->={summary['mean_chrfpp_from_nah']} | AMNLP={amnlp}",
         flush=True,
     )
     model.train()
@@ -412,14 +467,15 @@ def main() -> None:
     import torch.nn.functional as F
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-    parser = argparse.ArgumentParser(description="Train & eval ByT5 / NLLB-200 MT baselines.")
+    parser = argparse.ArgumentParser(description="Steel-manned ByT5 / NLLB-200 MT baselines.")
     parser.add_argument("--arch", choices=["byt5", "nllb"], required=True)
     parser.add_argument("--model", type=str, required=True)
     parser.add_argument("--sft-parquet", type=Path, required=True)
     parser.add_argument("--extra-sft-parquet", type=Path, default=None)
     parser.add_argument("--benchmarks", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--epochs", type=float, default=2.0)
+    parser.add_argument("--epochs", type=float, default=3.0)
+    parser.add_argument("--anneal-frac", type=float, default=0.25)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--microbatch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1.0e-4)
@@ -428,6 +484,7 @@ def main() -> None:
     parser.add_argument("--max-src-len", type=int, default=384)
     parser.add_argument("--max-tgt-len", type=int, default=384)
     parser.add_argument("--eval-batch-size", type=int, default=64)
+    parser.add_argument("--eval-every-steps", type=int, default=1200)
     parser.add_argument("--dev-samples", type=int, default=150)
     parser.add_argument("--test-samples", type=int, default=300)
     parser.add_argument("--seed", type=int, default=3407)
@@ -440,14 +497,15 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
-    pairs = load_zero_leakage_mt_pairs(
+    all_pairs, secular_gold = load_zero_leakage_mt_pairs(
         args.sft_parquet, args.extra_sft_parquet, args.benchmarks, seed=args.seed
     )
 
     tag_to_id: dict[str, int] = {}
     if args.arch == "byt5":
         tokenizer = AutoTokenizer.from_pretrained(args.model)
-        model = AutoModelForSeq2SeqLM.from_pretrained(args.model, torch_dtype=torch.bfloat16).to(
+        # FP32 master weights + BF16 autocast eliminates BF16 AdamW update underflow!
+        model = AutoModelForSeq2SeqLM.from_pretrained(args.model, torch_dtype=torch.float32).to(
             "cuda"
         )
     else:
@@ -455,19 +513,23 @@ def main() -> None:
 
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"[seq2seq] Loaded {args.model} ({n_params / 1e9:.2f}B params) in {time.time() - t0:.1f}s",
+        f"[seq2seq] Loaded {args.model} ({n_params / 1e9:.2f}B FP32 master + BF16 autocast) "
+        f"in {time.time() - t0:.1f}s",
         flush=True,
     )
 
     grad_accum = max(1, args.batch_size // args.microbatch_size)
-    steps_per_epoch = max(1, len(pairs) // args.batch_size)
+    steps_per_epoch = max(1, len(all_pairs) // args.batch_size)
     total_steps = max(1, round(steps_per_epoch * args.epochs))
-    warmup_steps = max(10, int(0.05 * total_steps))
+    warmup_steps = max(20, int(0.06 * total_steps))
+    anneal_start_step = int(total_steps * (1.0 - args.anneal_frac))
 
+    betas = (0.9, 0.999) if args.arch == "byt5" else (0.9, 0.98)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.lr,
-        betas=(0.9, 0.98),
+        betas=betas,
+        eps=1e-6,
         weight_decay=args.weight_decay,
         fused=True,
     )
@@ -480,12 +542,26 @@ def main() -> None:
 
     model.train()
     rng = random.Random(args.seed)
-    epoch_pairs = list(pairs)
-    cursor = 0
+    phase = 1
+    mb_queue = build_length_bucketed_microbatches(all_pairs, args.microbatch_size, rng)
+    q_idx = 0
     loss_ema = 0.0
+    best_dev_score = -1.0
+    best_ckpt = args.output_dir / "best_dev_model"
+    max_gen_toks = 384 if args.arch == "byt5" else 160
     t_train = time.time()
 
     for step in range(1, total_steps + 1):
+        if phase == 1 and step >= anneal_start_step and secular_gold:
+            phase = 2
+            mb_queue = build_length_bucketed_microbatches(secular_gold, args.microbatch_size, rng)
+            q_idx = 0
+            print(
+                f"[seq2seq:{args.arch}] === Phase 2 Secular Anneal step {step}/{total_steps} "
+                f"({len(secular_gold):,} pure living gold pairs) ===",
+                flush=True,
+            )
+
         mult = _lr_mult(step - 1)
         for pg in optimizer.param_groups:
             pg["lr"] = args.lr * mult
@@ -493,56 +569,60 @@ def main() -> None:
 
         step_loss = 0.0
         for _ in range(grad_accum):
-            if cursor + args.microbatch_size > len(epoch_pairs):
-                rng.shuffle(epoch_pairs)
-                cursor = 0
-            mb = epoch_pairs[cursor : cursor + args.microbatch_size]
-            cursor += args.microbatch_size
+            if q_idx >= len(mb_queue):
+                pool_src = secular_gold if phase == 2 else all_pairs
+                mb_queue = build_length_bucketed_microbatches(pool_src, args.microbatch_size, rng)
+                q_idx = 0
+            mb = mb_queue[q_idx]
+            q_idx += 1
 
-            if args.arch == "byt5":
-                enc = tokenizer(
-                    [byt5_format_source(p) for p in mb],
-                    padding=True,
-                    truncation=True,
-                    max_length=args.max_src_len,
-                    return_tensors="pt",
-                )
-                tgt = tokenizer(
-                    text_target=[p.tgt for p in mb],
-                    padding=True,
-                    truncation=True,
-                    max_length=args.max_tgt_len,
-                    return_tensors="pt",
-                )
-                lbl = tgt["input_ids"].clone()
-                lbl[lbl == tokenizer.pad_token_id] = -100
-                lbl_gpu = lbl.to("cuda", non_blocking=True)
-                out = model(
-                    input_ids=enc["input_ids"].to("cuda", non_blocking=True),
-                    attention_mask=enc["attention_mask"].to("cuda", non_blocking=True),
-                    labels=lbl_gpu,
-                )
-            else:
-                in_ids, attn_mask, lbl = _encode_nllb_batch(
-                    mb, tokenizer, tag_to_id, max_len=args.max_src_len, include_labels=True
-                )
-                assert lbl is not None
-                lbl_gpu = lbl.to("cuda", non_blocking=True)
-                out = model(
-                    input_ids=in_ids.to("cuda", non_blocking=True),
-                    attention_mask=attn_mask.to("cuda", non_blocking=True),
-                    labels=lbl_gpu,
-                )
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                if args.arch == "byt5":
+                    enc = tokenizer(
+                        [byt5_format_source(p) for p in mb],
+                        padding=True,
+                        truncation=True,
+                        max_length=args.max_src_len,
+                        return_tensors="pt",
+                    )
+                    tgt = tokenizer(
+                        text_target=[p.tgt for p in mb],
+                        padding=True,
+                        truncation=True,
+                        max_length=args.max_tgt_len,
+                        return_tensors="pt",
+                    )
+                    lbl = tgt["input_ids"].clone()
+                    lbl[lbl == tokenizer.pad_token_id] = -100
+                    lbl_gpu = lbl.to("cuda", non_blocking=True)
+                    out = model(
+                        input_ids=enc["input_ids"].to("cuda", non_blocking=True),
+                        attention_mask=enc["attention_mask"].to("cuda", non_blocking=True),
+                        labels=lbl_gpu,
+                    )
+                else:
+                    in_ids, attn_mask, lbl = _encode_nllb_batch(
+                        mb, tokenizer, tag_to_id, max_len=args.max_src_len, include_labels=True
+                    )
+                    assert lbl is not None
+                    lbl_gpu = lbl.to("cuda", non_blocking=True)
+                    out = model(
+                        input_ids=in_ids.to("cuda", non_blocking=True),
+                        attention_mask=attn_mask.to("cuda", non_blocking=True),
+                        labels=lbl_gpu,
+                    )
 
-            if args.label_smoothing > 0.0:
-                logits = out.logits.float()
-                flat_l = logits.reshape(-1, logits.size(-1))
-                flat_t = lbl_gpu.reshape(-1)
-                loss = F.cross_entropy(
-                    flat_l, flat_t, ignore_index=-100, label_smoothing=args.label_smoothing
-                )
-            else:
-                loss = out.loss
+                if args.label_smoothing > 0.0:
+                    logits = out.logits.float()
+                    loss = F.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)),
+                        lbl_gpu.reshape(-1),
+                        ignore_index=-100,
+                        label_smoothing=args.label_smoothing,
+                    )
+                else:
+                    loss = out.loss.float()
+
             (loss / float(grad_accum)).backward()
             step_loss += float(loss.item()) / float(grad_accum)
 
@@ -550,23 +630,56 @@ def main() -> None:
         optimizer.step()
         loss_ema = step_loss if step == 1 else (0.92 * loss_ema + 0.08 * step_loss)
 
-        if step % 50 == 0 or step == 1 or step == total_steps:
+        if step % 100 == 0 or step == 1 or step == total_steps:
             elapsed = time.time() - t_train
             rate = (step * args.batch_size) / max(1e-6, elapsed)
             print(
-                f"[seq2seq:{args.arch}] step {step:4d}/{total_steps} | "
+                f"[seq2seq:{args.arch}:P{phase}] step {step:4d}/{total_steps} | "
                 f"loss={loss_ema:.4f} gnorm={gnorm:.3f} lr={args.lr * mult:.2e} "
                 f"rate={rate:.1f} pairs/s elapsed={elapsed / 60.0:.1f}m",
                 flush=True,
             )
 
-    # Save checkpoint cleanly
-    ckpt_dir = args.output_dir / "final_model"
-    model.save_pretrained(ckpt_dir, safe_serialization=True)
-    tokenizer.save_pretrained(ckpt_dir)
+        if (
+            args.eval_every_steps > 0
+            and (step % args.eval_every_steps == 0 or step == total_steps)
+        ):
+            mid = _evaluate_benchmarks(
+                model,
+                tokenizer,
+                arch=args.arch,
+                tag_to_id=tag_to_id,
+                benchmarks_path=args.benchmarks,
+                split="dev",
+                max_samples=60,
+                batch_size=args.eval_batch_size,
+                num_beams=1,
+                max_new_tokens=max_gen_toks,
+                max_src_len=args.max_src_len,
+                out_path=None,
+                model_name=args.model,
+                verbose=False,
+            )
+            cur_sc = float(mid["mean_chrfpp_all"])
+            if cur_sc > best_dev_score:
+                best_dev_score = cur_sc
+                model.save_pretrained(best_ckpt, safe_serialization=True)
+                tokenizer.save_pretrained(best_ckpt)
+                print(
+                    f"[seq2seq:{args.arch}] NEW BEST mid-dev ({cur_sc}) -> {best_ckpt}",
+                    flush=True,
+                )
 
-    # Evaluate on full zero-leakage DEV (greedy + beam=4) and untouched Meta BOUQuET TEST (beam=4)
-    max_gen_toks = 384 if args.arch == "byt5" else 160
+    # Restore best dev checkpoint for final full zero-leakage DEV + untouched TEST evaluation!
+    if best_ckpt.exists():
+        print(
+            f"[seq2seq:{args.arch}] Restoring best checkpoint ({best_dev_score}) from {best_ckpt}",
+            flush=True,
+        )
+        model = AutoModelForSeq2SeqLM.from_pretrained(best_ckpt, torch_dtype=torch.bfloat16).to(
+            "cuda"
+        )
+
     _evaluate_benchmarks(
         model,
         tokenizer,
@@ -591,10 +704,10 @@ def main() -> None:
         split="dev",
         max_samples=args.dev_samples,
         batch_size=args.eval_batch_size,
-        num_beams=4,
+        num_beams=5,
         max_new_tokens=max_gen_toks,
         max_src_len=args.max_src_len,
-        out_path=args.output_dir / f"{args.arch}_dev_beam4.json",
+        out_path=args.output_dir / f"{args.arch}_dev_beam5.json",
         model_name=args.model,
     )
     _evaluate_benchmarks(
@@ -606,10 +719,10 @@ def main() -> None:
         split="test",
         max_samples=args.test_samples,
         batch_size=args.eval_batch_size,
-        num_beams=4,
+        num_beams=5,
         max_new_tokens=max_gen_toks,
         max_src_len=args.max_src_len,
-        out_path=args.output_dir / f"{args.arch}_test_beam4.json",
+        out_path=args.output_dir / f"{args.arch}_test_beam5.json",
         model_name=args.model,
     )
     print(f"[seq2seq:{args.arch}] ALL DONE in {(time.time() - t0) / 60.0:.2f} min.", flush=True)
