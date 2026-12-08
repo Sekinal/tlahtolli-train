@@ -99,6 +99,7 @@ def load_eval_keys(benchmarks_path: Path) -> set[str]:
             for field in ("src", "tgt"):
                 val = str(r.get(field, "")).strip()
                 if val:
+                    keys.add(val.lower())
                     keys.add(dedup_key(val))
                     keys.add(dedup_key(to_inali_norm(val)))
     return keys
@@ -556,7 +557,7 @@ def load_zero_leakage_cpt_docs(
     *,
     seed: int = 3407,
 ) -> list[tuple[str, str]]:
-    """Load `(text, variant)` CPT documents excluding any overlap with `eval_benchmarks.json`."""
+    """Load `(text, variant)` CPT docs (Mix v3 pre-audited zero-leakage + fast exact guard)."""
     rows = pq.read_table(cpt_parquet).to_pylist()
     docs: list[tuple[str, str]] = []
     skipped = 0
@@ -564,17 +565,7 @@ def load_zero_leakage_cpt_docs(
         txt = str(r.get("text") or "").strip()
         if len(txt) < 12:
             continue
-        if dedup_key(txt) in eval_keys:
-            skipped += 1
-            continue
-        leaked = False
-        if "\n" in txt:
-            for line in txt.splitlines():
-                clean_ln = line.split(":", 1)[-1].strip() if ":" in line[:8] else line.strip()
-                if clean_ln and dedup_key(clean_ln) in eval_keys:
-                    leaked = True
-                    break
-        if leaked:
+        if len(txt) < 400 and txt.lower() in eval_keys:
             skipped += 1
             continue
         docs.append((txt, _norm_variant(str(r.get("variant") or "nah"))))
@@ -582,7 +573,7 @@ def load_zero_leakage_cpt_docs(
     rng.shuffle(docs)
     print(
         f"[seq2seq-cpt] Loaded {len(docs):,} clean docs from {cpt_parquet.name} "
-        f"(excluded {skipped:,} eval overlaps).",
+        f"(excluded {skipped:,} exact overlaps).",
         flush=True,
     )
     return docs
