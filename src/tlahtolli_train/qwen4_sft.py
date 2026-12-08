@@ -190,7 +190,13 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Zero-bleed Stage-2 SFT for Qwen4-35B-A3B.")
     parser.add_argument("--model", type=str, default="Qwen/Qwen4-35B-A3B")
-    parser.add_argument("--resume-delta", type=Path, required=True, help="Stage-1 CPT delta dir")
+    parser.add_argument(
+        "--resume-delta", type=Path, default=None, help="Optional Stage-1/2 delta dir"
+    )
+    parser.add_argument("--r-expert", type=int, default=16)
+    parser.add_argument("--alpha-expert", type=float, default=32.0)
+    parser.add_argument("--r-dense", type=int, default=64)
+    parser.add_argument("--alpha-dense", type=float, default=128.0)
     parser.add_argument("--sft-parquet", type=Path, required=True)
     parser.add_argument("--extra-sft-parquet", type=Path, nargs="*", default=[])
     parser.add_argument("--val-sft-parquet", type=Path, required=True)
@@ -220,21 +226,39 @@ def main() -> None:
     log_path = args.output_dir / "sft_metrics.jsonl"
 
     t0 = time.time()
-    manifest_in = json.loads(
-        (args.resume_delta / "delta_manifest.json").read_text(encoding="utf-8")
-    )
-    adapter_cfg = Qwen4AdapterConfig(**manifest_in["adapter_config"])
+    if args.resume_delta is not None:
+        manifest_in = json.loads(
+            (args.resume_delta / "delta_manifest.json").read_text(encoding="utf-8")
+        )
+        adapter_cfg = Qwen4AdapterConfig(**manifest_in["adapter_config"])
+        load_desc = f"{args.model} + delta {args.resume_delta}"
+    else:
+        adapter_cfg = Qwen4AdapterConfig(
+            r_expert=args.r_expert,
+            alpha_expert=args.alpha_expert,
+            r_dense=args.r_dense,
+            alpha_dense=args.alpha_dense,
+            dropout=0.0,
+            train_embeddings=True,
+            train_lm_head=True,
+            train_router_and_ple=True,
+            train_hyper_connections=True,
+            router_aux_loss_coef=0.001,
+        )
+        load_desc = (
+            f"{args.model} (fresh MoE rsLoRA r_dense={args.r_dense}, r_expert={args.r_expert})"
+        )
 
     print(
-        f"[qwen4-sft] Loading {args.model} + Stage-1 delta {args.resume_delta} "
-        f"(ple_on_gpu={args.ple_on_gpu})...",
+        f"[qwen4-sft] Loading {load_desc} (ple_on_gpu={args.ple_on_gpu})...",
         flush=True,
     )
     model, tokenizer, mem_info = load_qwen4_text_lm(
         args.model, device="cuda:0", gradient_checkpointing=True, ple_on_gpu=args.ple_on_gpu
     )
     adapt_stats = apply_qwen4_moe_rslora(model, adapter_cfg)
-    load_qwen4_delta_checkpoint(model, args.resume_delta)
+    if args.resume_delta is not None:
+        load_qwen4_delta_checkpoint(model, args.resume_delta)
     print(f"[qwen4-sft] Placement={mem_info} | Adapter={adapt_stats}", flush=True)
 
     all_rows: list[dict[str, Any]] = pl.read_parquet(args.sft_parquet).to_dicts()
@@ -405,15 +429,25 @@ def main() -> None:
     print(f"[qwen4-sft] Saved delta -> {final_delta}", flush=True)
 
     if args.merge_export_dir is not None:
+        import shutil
+
         print(
             f"[qwen4-sft] Merging rsLoRA in FP32 and exporting to {args.merge_export_dir}...",
             flush=True,
         )
         n_merged = merge_qwen4_moe_rslora(model)
         model.config.use_cache = True
+        if hasattr(model.config, "output_router_logits"):
+            model.config.output_router_logits = False
         args.merge_export_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(args.merge_export_dir, safe_serialization=True)
         tokenizer.save_pretrained(args.merge_export_dir)
+        base_dir = Path(args.model)
+        if base_dir.is_dir():
+            for py_f in base_dir.glob("*.py"):
+                dst = args.merge_export_dir / py_f.name
+                if not dst.exists():
+                    shutil.copy2(py_f, dst)
         print(f"[qwen4-sft] Merged {n_merged} wrappers -> {args.merge_export_dir}", flush=True)
 
     print(f"[qwen4-sft] DONE in {(time.time() - t0) / 60.0:.2f} min.", flush=True)
