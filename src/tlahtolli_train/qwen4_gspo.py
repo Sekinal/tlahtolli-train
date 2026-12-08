@@ -374,17 +374,78 @@ def _extract_src_from_prompt(prompt: str) -> str:
     return prompt.strip()
 
 
-def _infer_langs_from_task(task: str) -> tuple[str, str]:
+_VARIANT_NAMES_ES = {
+    "nhe": "náhuatl de la Huasteca Oriental",
+    "nhw": "náhuatl de la Huasteca Occidental",
+    "azz": "náhuatl de la Sierra de Puebla",
+    "nlv": "náhuatl de Orizaba",
+    "nhn": "náhuatl central",
+    "nhi": "náhuatl de Zacatlán-Ahuacatlán-Tepetzintla",
+    "ppl": "náhuat pipil",
+}
+_VARIANT_NAMES_EN = {
+    "nhe": "Eastern Huasteca Nahuatl",
+    "nhw": "Western Huasteca Nahuatl",
+    "azz": "Highland Puebla Nahuatl",
+    "nlv": "Orizaba Nahuatl",
+    "nhn": "Central Nahuatl",
+    "nhi": "Zacatlán-Ahuacatlán-Tepetzintla Nahuatl",
+    "ppl": "Pipil Nawat",
+}
+
+
+def _build_rl_prompt(src: str, src_lang: str, tgt_lang: str, variant: str) -> str:
+    if src_lang == "es" and tgt_lang == "nah":
+        spec = (
+            f" (variante: {_VARIANT_NAMES_ES[variant]} ({variant}))"
+            if variant in _VARIANT_NAMES_ES
+            else ""
+        )
+        return f"Traduce del español al náhuatl{spec}. Responde solo con la traducción.\n{src}"
+    if src_lang == "nah" and tgt_lang == "es":
+        spec = f" ({_VARIANT_NAMES_ES[variant]})" if variant in _VARIANT_NAMES_ES else ""
+        return f"Traduce del náhuatl{spec} al español. Responde solo con la traducción.\n{src}"
+    if src_lang == "en" and tgt_lang == "nah":
+        spec = (
+            f" ({_VARIANT_NAMES_EN[variant]} ({variant}))" if variant in _VARIANT_NAMES_EN else ""
+        )
+        return f"Translate from English to Nahuatl{spec}. Output only the translation.\n{src}"
+    if src_lang == "nah" and tgt_lang == "en":
+        spec = f" ({_VARIANT_NAMES_EN[variant]})" if variant in _VARIANT_NAMES_EN else ""
+        return f"Translate from Nahuatl{spec} to English. Output only the translation.\n{src}"
+    return f"Translate:\n{src}"
+
+
+def _infer_langs_from_task(task: str, user_prompt: str) -> tuple[str, str] | None:
     t = task.lower()
-    if t.startswith("mt_es_to_nah") or t == "es_to_nah":
+    if t in ("mt_gold_to_nah", "mt_es_to_nah", "es_to_nah"):
         return "es", "nah"
-    if t.startswith("mt_nah_to_es") or t == "nah_to_es":
+    if t in ("mt_gold_from_nah", "mt_nah_to_es", "nah_to_es"):
         return "nah", "es"
-    if t.startswith("mt_en_to_nah") or t == "en_to_nah":
+    if t in ("mt_pivot_en_to_nah", "mt_en_to_nah", "en_to_nah"):
         return "en", "nah"
-    if t.startswith("mt_nah_to_en") or t == "nah_to_en":
+    if t in ("mt_pivot_en_from_nah", "mt_nah_to_en", "nah_to_en"):
         return "nah", "en"
-    return "es", "nah"
+    if t == "tail_variant_mt":
+        low = user_prompt.lower()
+        if "del español al náhuat" in low:
+            return "es", "nah"
+        if "al español" in low:
+            return "nah", "es"
+        if "english to nahuat" in low:
+            return "en", "nah"
+        if "to english" in low:
+            return "nah", "en"
+    return None
+
+
+def _extract_user_assistant(row: dict[str, Any]) -> tuple[str, str]:
+    msgs = row.get("messages")
+    if isinstance(msgs, list) and len(msgs) >= 2:
+        u = str(msgs[0].get("content", "")).strip()
+        a = str(msgs[1].get("content", "")).strip()
+        return u, a
+    return str(row.get("prompt", "")).strip(), str(row.get("response", "")).strip()
 
 
 def build_zero_leakage_rl_pool(
@@ -418,7 +479,18 @@ def build_zero_leakage_rl_pool(
         "polysynthetic_nah_to_es_en": [],
     }
     seen_pairs: set[tuple[str, str, str]] = set()
-    mt_tasks = {"mt_es_to_nah", "mt_nah_to_es", "mt_en_to_nah", "mt_nah_to_en"}
+    # Strictly living gold secular MT + lossless EN<->NAH pivot + tail living variants (0% Bible!)
+    gold_tasks = {
+        "mt_gold_to_nah",
+        "mt_gold_from_nah",
+        "mt_pivot_en_to_nah",
+        "mt_pivot_en_from_nah",
+        "tail_variant_mt",
+        "mt_es_to_nah",
+        "mt_nah_to_es",
+        "mt_en_to_nah",
+        "mt_nah_to_en",
+    }
 
     paths = [sft_parquet] + ([extra_sft_parquet] if extra_sft_parquet is not None else [])
     for p in paths:
@@ -427,19 +499,21 @@ def build_zero_leakage_rl_pool(
         tbl = pq.read_table(p)
         for row in tbl.to_pylist():
             task = str(row.get("task", ""))
-            if task not in mt_tasks:
+            if task not in gold_tasks:
                 continue
             domain = str(row.get("domain", "secular"))
             source = str(row.get("source", ""))
-            # Strictly living secular MT only (zero Bible / religious!)
             if domain == "religious" or "ebible" in source.lower() or "bible" in source.lower():
                 continue
 
-            prompt = str(row.get("prompt", "")).strip()
-            ref = str(row.get("response", "")).strip()
-            if not prompt or not ref or "\n" in ref:
+            raw_prompt, ref = _extract_user_assistant(row)
+            if not raw_prompt or not ref or "\n" in ref:
                 continue
-            src = _extract_src_from_prompt(prompt)
+            langs = _infer_langs_from_task(task, raw_prompt)
+            if langs is None:
+                continue
+            src_lang, tgt_lang = langs
+            src = _extract_src_from_prompt(raw_prompt)
             r_words = _alpha_words(ref)
             s_words = _alpha_words(src)
             if not (4 <= len(r_words) <= 45 and 3 <= len(s_words) <= 45):
@@ -449,21 +523,22 @@ def build_zero_leakage_rl_pool(
             if dedup_key(src) in forbidden_keys or dedup_key(ref) in forbidden_keys:
                 continue
 
-            src_lang, tgt_lang = _infer_langs_from_task(task)
             variant = str(row.get("variant", "unknown")).strip().lower()
-            pair_sig = (src_lang + "_" + tgt_lang, dedup_key(src), dedup_key(ref))
+            pair_sig = (f"{src_lang}_{tgt_lang}", dedup_key(src), dedup_key(ref))
             if pair_sig in seen_pairs:
                 continue
             seen_pairs.add(pair_sig)
 
+            # Use harmonized eval-matching variant prompt header!
+            clean_prompt = _build_rl_prompt(src, src_lang, tgt_lang, variant)
             item = RLPromptItem(
-                prompt_text=prompt,
+                prompt_text=clean_prompt,
                 src_text=src,
                 reference=ref,
                 src_lang=src_lang,
                 tgt_lang=tgt_lang,
                 variant=variant,
-                source_name=source,
+                source_name=source or task,
             )
             key = f"{src_lang}_to_{tgt_lang}"
             if src_lang == "nah" and any(len(w) >= 12 for w in s_words):
@@ -540,6 +615,7 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=200)
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--reasoning-effort", choices=["off", "low"], default="off")
     parser.add_argument("--ple-on-gpu", action="store_true")
     args = parser.parse_args()
 
@@ -557,7 +633,15 @@ def main() -> None:
         max_prompts=args.max_prompts,
         seed=args.seed,
     )
-    print(f"[qwen4-gspo] Curated {len(pool):,} zero-leakage living secular MT prompts.", flush=True)
+    if not pool:
+        msg = "RL prompt pool is empty! Check task names and parquet schema."
+        raise RuntimeError(msg)
+    dir_counts = Counter(f"{x.src_lang}->{x.tgt_lang}" for x in pool)
+    print(
+        f"[qwen4-gspo] Curated {len(pool):,} zero-leakage living secular MT prompts: "
+        f"{dict(dir_counts)}",
+        flush=True,
+    )
 
     print("[qwen4-gspo] Loading Qwen4 base + Stage-2 SFT π_ref...", flush=True)
     model, tokenizer, mem = load_qwen4_text_lm(
@@ -624,7 +708,7 @@ def main() -> None:
             encode_qwen4_eval_prompt(
                 tokenizer,
                 [{"role": "user", "content": it.prompt_text}],
-                reasoning_effort="off",
+                reasoning_effort=args.reasoning_effort,
             )[:384]
             for it in batch_items
         ]
