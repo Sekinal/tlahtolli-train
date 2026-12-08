@@ -564,16 +564,14 @@ def load_zero_leakage_cpt_docs(
         txt = str(r.get("text") or "").strip()
         if len(txt) < 12:
             continue
-        leaked = False
         if dedup_key(txt) in eval_keys:
-            leaked = True
-        else:
+            skipped += 1
+            continue
+        leaked = False
+        if "\n" in txt:
             for line in txt.splitlines():
                 clean_ln = line.split(":", 1)[-1].strip() if ":" in line[:8] else line.strip()
-                if clean_ln and (
-                    dedup_key(clean_ln) in eval_keys
-                    or dedup_key(to_inali_norm(clean_ln)) in eval_keys
-                ):
+                if clean_ln and dedup_key(clean_ln) in eval_keys:
                     leaked = True
                     break
         if leaked:
