@@ -18,6 +18,7 @@ Maximally optimized WMT/AmericasNLP seq2seq training recipe on 1× B300 (288 GB 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import random
@@ -462,6 +463,309 @@ def _evaluate_benchmarks(
     return summary
 
 
+def _random_split_positive(total: int, k: int, rng: random.Random) -> list[int]:
+    if k <= 1:
+        return [max(1, total)]
+    total = max(total, k)
+    cuts = sorted(rng.sample(range(1, total), k - 1))
+    out = [cuts[0]]
+    for a, b in itertools.pairwise(cuts):
+        out.append(b - a)
+    out.append(total - cuts[-1])
+    return out
+
+
+def _corrupt_byt5_span(
+    token_ids: list[int],
+    sentinel_ids: list[int],
+    eos_id: int,
+    rng: random.Random,
+    *,
+    noise_density: float = 0.15,
+    mean_span: float = 20.0,
+) -> tuple[list[int], list[int]]:
+    """Exact Xue et al. (2022) ByT5 byte-span corruption (`15%` noise, `20`-byte mean span)."""
+    n = len(token_ids)
+    if n < 8:
+        return [*token_ids, eos_id], [sentinel_ids[0], eos_id]
+
+    n_noise = max(1, min(n - 2, round(n * noise_density)))
+    n_non = n - n_noise
+    n_spans = max(1, min(len(sentinel_ids) - 1, n_noise, n_non, round(n_noise / mean_span)))
+
+    noise_lens = _random_split_positive(n_noise, n_spans, rng)
+    non_lens = _random_split_positive(n_non, n_spans, rng)
+
+    enc: list[int] = []
+    tgt: list[int] = []
+    pos = 0
+    for idx in range(n_spans):
+        enc.extend(token_ids[pos : pos + non_lens[idx]])
+        pos += non_lens[idx]
+        s_id = sentinel_ids[idx]
+        enc.append(s_id)
+        tgt.append(s_id)
+        tgt.extend(token_ids[pos : pos + noise_lens[idx]])
+        pos += noise_lens[idx]
+    if pos < n:
+        enc.extend(token_ids[pos:])
+    enc.append(eos_id)
+    tgt.append(sentinel_ids[n_spans])
+    tgt.append(eos_id)
+    return enc, tgt
+
+
+def _corrupt_nllb_denoise(
+    token_ids: list[int],
+    lang_id: int,
+    mask_id: int,
+    eos_id: int,
+    rng: random.Random,
+    *,
+    noise_density: float = 0.30,
+    mean_span: float = 3.5,
+) -> tuple[list[int], list[int]]:
+    """Exact mBART/NLLB span-masking text infilling (`30%` noise, mean span `3.5` tokens)."""
+    n = len(token_ids)
+    if n < 4:
+        return [lang_id, *token_ids, eos_id], [lang_id, *token_ids, eos_id]
+
+    n_noise = max(1, min(n - 1, round(n * noise_density)))
+    n_non = n - n_noise
+    n_spans = max(1, min(n_noise, n_non, round(n_noise / mean_span)))
+    noise_lens = _random_split_positive(n_noise, n_spans, rng)
+    non_lens = _random_split_positive(n_non, n_spans, rng)
+
+    enc = [lang_id]
+    pos = 0
+    for idx in range(n_spans):
+        enc.extend(token_ids[pos : pos + non_lens[idx]])
+        pos += non_lens[idx]
+        enc.append(mask_id)
+        pos += noise_lens[idx]
+    if pos < n:
+        enc.extend(token_ids[pos:])
+    enc.append(eos_id)
+    tgt = [lang_id, *token_ids, eos_id]
+    return enc, tgt
+
+
+def load_zero_leakage_cpt_docs(
+    cpt_parquet: Path,
+    eval_keys: set[str],
+    *,
+    seed: int = 3407,
+) -> list[tuple[str, str]]:
+    """Load `(text, variant)` CPT documents excluding any overlap with `eval_benchmarks.json`."""
+    rows = pq.read_table(cpt_parquet).to_pylist()
+    docs: list[tuple[str, str]] = []
+    skipped = 0
+    for r in rows:
+        txt = str(r.get("text") or "").strip()
+        if len(txt) < 12:
+            continue
+        leaked = False
+        if dedup_key(txt) in eval_keys:
+            leaked = True
+        else:
+            for line in txt.splitlines():
+                clean_ln = line.split(":", 1)[-1].strip() if ":" in line[:8] else line.strip()
+                if clean_ln and (
+                    dedup_key(clean_ln) in eval_keys
+                    or dedup_key(to_inali_norm(clean_ln)) in eval_keys
+                ):
+                    leaked = True
+                    break
+        if leaked:
+            skipped += 1
+            continue
+        docs.append((txt, _norm_variant(str(r.get("variant") or "nah"))))
+    rng = random.Random(seed)
+    rng.shuffle(docs)
+    print(
+        f"[seq2seq-cpt] Loaded {len(docs):,} clean docs from {cpt_parquet.name} "
+        f"(excluded {skipped:,} eval overlaps).",
+        flush=True,
+    )
+    return docs
+
+
+def run_stage1_cpt(
+    model: Any,
+    tokenizer: Any,
+    *,
+    arch: str,
+    tag_to_id: dict[str, int],
+    cpt_parquet: Path,
+    cpt_anneal_parquet: Path | None,
+    eval_keys: set[str],
+    output_dir: Path,
+    cpt_steps: int,
+    anneal_frac: float,
+    batch_size: int,
+    microbatch_size: int,
+    cpt_lr: float,
+    weight_decay: float,
+    max_len: int,
+    seed: int,
+) -> None:
+    """Run Stage-1A CPT + Stage-1B Living Secular Anneal using each model's native pretrain loss."""
+    import torch
+
+    cpt_docs = load_zero_leakage_cpt_docs(cpt_parquet, eval_keys, seed=seed)
+    anneal_docs = (
+        load_zero_leakage_cpt_docs(cpt_anneal_parquet, eval_keys, seed=seed + 1)
+        if cpt_anneal_parquet is not None and cpt_anneal_parquet.exists()
+        else []
+    )
+    if not cpt_docs:
+        return
+
+    grad_accum = max(1, batch_size // microbatch_size)
+    warmup_steps = max(20, int(0.05 * cpt_steps))
+    anneal_start = int(cpt_steps * (1.0 - anneal_frac)) if anneal_docs else cpt_steps + 1
+
+    betas = (0.9, 0.999) if arch == "byt5" else (0.9, 0.98)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=cpt_lr,
+        betas=betas,
+        eps=1e-6,
+        weight_decay=weight_decay,
+        fused=True,
+    )
+
+    pad_id = int(tokenizer.pad_token_id)
+    eos_id = int(tokenizer.eos_token_id)
+    sentinel_ids = (
+        [int(tokenizer.convert_tokens_to_ids(f"<extra_id_{i}>")) for i in range(64)]
+        if arch == "byt5"
+        else []
+    )
+    mask_id = (
+        int(tokenizer.mask_token_id)
+        if getattr(tokenizer, "mask_token_id", None) is not None
+        else int(tokenizer.unk_token_id)
+    )
+
+    def _build_cpt_batches(
+        docs: list[tuple[str, str]], rng_local: random.Random
+    ) -> list[list[tuple[str, str]]]:
+        shuf = list(docs)
+        rng_local.shuffle(shuf)
+        mega_sz = microbatch_size * 32
+        out_b: list[list[tuple[str, str]]] = []
+        for s in range(0, len(shuf), mega_sz):
+            mega = shuf[s : s + mega_sz]
+            mega.sort(key=lambda d: len(d[0]))
+            for j in range(0, len(mega), microbatch_size):
+                ch = mega[j : j + microbatch_size]
+                if len(ch) == microbatch_size:
+                    out_b.append(ch)
+        rng_local.shuffle(out_b)
+        return out_b
+
+    rng = random.Random(seed + 101)
+    phase = 1
+    queue = _build_cpt_batches(cpt_docs, rng)
+    q_idx = 0
+    loss_ema = 0.0
+    t_start = time.time()
+    model.train()
+
+    for step in range(1, cpt_steps + 1):
+        if phase == 1 and step >= anneal_start and anneal_docs:
+            phase = 2
+            queue = _build_cpt_batches(anneal_docs, rng)
+            q_idx = 0
+            print(
+                f"[seq2seq-cpt:{arch}] === Stage-1B Living Secular Anneal step {step}/{cpt_steps} "
+                f"({len(anneal_docs):,} docs) ===",
+                flush=True,
+            )
+
+        if step <= warmup_steps:
+            mult = float(step) / float(warmup_steps)
+        else:
+            prog = float(step - warmup_steps) / float(max(1, cpt_steps - warmup_steps))
+            mult = 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+        for pg in optimizer.param_groups:
+            pg["lr"] = cpt_lr * mult
+        optimizer.zero_grad(set_to_none=True)
+
+        step_loss = 0.0
+        for _ in range(grad_accum):
+            if q_idx >= len(queue):
+                src_pool = anneal_docs if phase == 2 else cpt_docs
+                queue = _build_cpt_batches(src_pool, rng)
+                q_idx = 0
+            mb = queue[q_idx]
+            q_idx += 1
+
+            raw_ids = tokenizer(
+                [d[0] for d in mb],
+                add_special_tokens=False,
+                truncation=True,
+                max_length=max_len - 4,
+            )["input_ids"]
+
+            enc_seqs: list[list[int]] = []
+            tgt_seqs: list[list[int]] = []
+            for (_, var), ids in zip(mb, raw_ids, strict=True):
+                if arch == "byt5":
+                    e_seq, t_seq = _corrupt_byt5_span(ids, sentinel_ids, eos_id, rng)
+                else:
+                    l_id = tag_to_id[nllb_lang_tag("nah", var)]
+                    e_seq, t_seq = _corrupt_nllb_denoise(ids, l_id, mask_id, eos_id, rng)
+                enc_seqs.append(e_seq)
+                tgt_seqs.append(t_seq)
+
+            max_e = max(len(s) for s in enc_seqs)
+            max_t = max(len(s) for s in tgt_seqs)
+            in_ids = torch.full((len(mb), max_e), pad_id, dtype=torch.long)
+            attn_m = torch.zeros((len(mb), max_e), dtype=torch.long)
+            lbl = torch.full((len(mb), max_t), -100, dtype=torch.long)
+            for i, (es, ts) in enumerate(zip(enc_seqs, tgt_seqs, strict=True)):
+                in_ids[i, : len(es)] = torch.tensor(es, dtype=torch.long)
+                attn_m[i, : len(es)] = 1
+                lbl[i, : len(ts)] = torch.tensor(ts, dtype=torch.long)
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model(
+                    input_ids=in_ids.to("cuda", non_blocking=True),
+                    attention_mask=attn_m.to("cuda", non_blocking=True),
+                    labels=lbl.to("cuda", non_blocking=True),
+                )
+                loss = out.loss.float()
+            (loss / float(grad_accum)).backward()
+            step_loss += float(loss.item()) / float(grad_accum)
+
+        gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+        optimizer.step()
+        loss_ema = step_loss if step == 1 else (0.92 * loss_ema + 0.08 * step_loss)
+
+        if step % 100 == 0 or step == 1 or step == cpt_steps:
+            el = time.time() - t_start
+            rate = (step * batch_size) / max(1e-6, el)
+            print(
+                f"[seq2seq-cpt:{arch}:S1.{phase}] step {step:4d}/{cpt_steps} | "
+                f"loss={loss_ema:.4f} gnorm={gnorm:.3f} lr={cpt_lr * mult:.2e} "
+                f"rate={rate:.1f} docs/s elapsed={el / 60.0:.1f}m",
+                flush=True,
+            )
+
+    cpt_dir = output_dir / "cpt_model"
+    model.save_pretrained(cpt_dir, safe_serialization=True)
+    tokenizer.save_pretrained(cpt_dir)
+    del optimizer
+    torch.cuda.empty_cache()
+    print(
+        f"[seq2seq-cpt:{arch}] Stage-1 CPT DONE in {(time.time() - t_start) / 60.0:.2f} min "
+        f"-> {cpt_dir}",
+        flush=True,
+    )
+
+
 def main() -> None:
     import torch
     import torch.nn.functional as F
@@ -470,6 +774,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Steel-manned ByT5 / NLLB-200 MT baselines.")
     parser.add_argument("--arch", choices=["byt5", "nllb"], required=True)
     parser.add_argument("--model", type=str, required=True)
+    parser.add_argument("--cpt-parquet", type=Path, default=None)
+    parser.add_argument("--cpt-anneal-parquet", type=Path, default=None)
+    parser.add_argument("--cpt-steps", type=int, default=0)
+    parser.add_argument("--cpt-lr", type=float, default=1.5e-4)
     parser.add_argument("--sft-parquet", type=Path, required=True)
     parser.add_argument("--extra-sft-parquet", type=Path, default=None)
     parser.add_argument("--benchmarks", type=Path, required=True)
@@ -517,6 +825,27 @@ def main() -> None:
         f"in {time.time() - t0:.1f}s",
         flush=True,
     )
+
+    if args.cpt_parquet is not None and args.cpt_steps > 0:
+        eval_keys = load_eval_keys(args.benchmarks)
+        run_stage1_cpt(
+            model,
+            tokenizer,
+            arch=args.arch,
+            tag_to_id=tag_to_id,
+            cpt_parquet=args.cpt_parquet,
+            cpt_anneal_parquet=args.cpt_anneal_parquet,
+            eval_keys=eval_keys,
+            output_dir=args.output_dir,
+            cpt_steps=args.cpt_steps,
+            anneal_frac=args.anneal_frac,
+            batch_size=args.batch_size,
+            microbatch_size=args.microbatch_size,
+            cpt_lr=args.cpt_lr,
+            weight_decay=args.weight_decay,
+            max_len=args.max_src_len,
+            seed=args.seed,
+        )
 
     grad_accum = max(1, args.batch_size // args.microbatch_size)
     steps_per_epoch = max(1, len(all_pairs) // args.batch_size)
