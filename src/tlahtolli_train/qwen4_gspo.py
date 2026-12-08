@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from tlahtolli_train.b300_engine import build_frontier_optimizers, lr_schedule_multiplier
-from tlahtolli_train.eval_chrf import clean_generation
+from tlahtolli_train.eval_chrf import clean_generation, evaluate_suite
 from tlahtolli_train.orthography import dedup_key, to_inali_norm
 from tlahtolli_train.qwen4_engine import (
     Qwen4AdapterConfig,
@@ -614,6 +614,13 @@ def main() -> None:
     parser.add_argument("--min-reward-std", type=float, default=0.01)
     parser.add_argument("--max-steps", type=int, default=200)
     parser.add_argument("--save-every", type=int, default=50)
+    parser.add_argument(
+        "--dev-eval-every",
+        type=int,
+        default=50,
+        help="Run a fast zero-leakage dev micro-eval (n=30/split) every N steps (0=off).",
+    )
+    parser.add_argument("--dev-eval-samples", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--reasoning-effort", choices=["off", "low"], default="off")
     parser.add_argument("--ple-on-gpu", action="store_true")
@@ -693,8 +700,48 @@ def main() -> None:
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
     eos_ids = _qwen4_eos_ids(tokenizer)
     best_ema_reward = -1.0
+    best_dev_chrf = -1.0
     ema_reward: float | None = None
     prompt_cursor = 0
+    dev_benchmarks: dict[str, list[dict[str, str]]] = {}
+    dev_keys: list[str] = []
+    if args.dev_eval_every > 0 and args.benchmarks is not None and args.benchmarks.exists():
+        dev_benchmarks = json.loads(args.benchmarks.read_text(encoding="utf-8"))
+        dev_keys = [k for k in sorted(dev_benchmarks) if "_dev_" in k]
+        # Step 0 baseline micro-dev eval (~40s) so every +delta is exact!
+        model.eval()
+        model.config.use_cache = True
+        s0_dev = evaluate_suite(
+            model,
+            tokenizer,
+            dev_benchmarks,
+            bench_keys=dev_keys,
+            max_samples=args.dev_eval_samples,
+            batch_size=64,
+            max_new_tokens=96,
+        )
+        best_dev_chrf = float(s0_dev["mean_chrfpp_all"])
+        print(
+            f"[qwen4-gspo] Step 0 Micro-Dev (n={args.dev_eval_samples}): "
+            f"ALL={s0_dev['mean_chrfpp_all']} | ->NAH={s0_dev['mean_chrfpp_to_nah']} "
+            f"(INALI={s0_dev['mean_chrfpp_to_nah_inali']}) | "
+            f"NAH->={s0_dev['mean_chrfpp_from_nah']}",
+            flush=True,
+        )
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "event": "micro_dev",
+                        "step": 0,
+                        "all": s0_dev["mean_chrfpp_all"],
+                        "to_nah": s0_dev["mean_chrfpp_to_nah"],
+                        "to_nah_inali": s0_dev["mean_chrfpp_to_nah_inali"],
+                        "from_nah": s0_dev["mean_chrfpp_from_nah"],
+                    }
+                )
+                + "\n"
+            )
 
     for step in range(1, args.max_steps + 1):
         step_t0 = time.time()
@@ -814,28 +861,34 @@ def main() -> None:
             comp_mask_cpu[i, plen - 1 : len(seq) - 1] = 1.0
         adv_cpu = torch.tensor(kept_advs, dtype=torch.float32)
 
-        # 4. Precompute exact π_old and zero-memory exact π_ref (Stage-2 SFT) token logprobs
+        # 4. Precompute exact zero-memory π_ref (Stage-2 SFT) token logprobs in model.train()
+        # (dropout=0.0) so Step 1 kl_mean is bitwise 0.0000! When gspo_epochs==1 (pure on-policy),
+        # old_logp = cur_logp.detach() — skipping an entire redundant forward pass!
+        model.train()
         model.config.use_cache = False
-        old_lp_chunks: list[torch.Tensor] = []
-        ref_lp_chunks: list[torch.Tensor] = []
-        with torch.no_grad():
-            for mb_s in range(0, n_kept, args.microbatch_seqs):
-                mb_e = min(mb_s + args.microbatch_seqs, n_kept)
-                mb_ids = seq_ids_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
-                old_lp_chunks.append(
-                    compute_chunked_token_logprobs(model, mb_ids, need_grad=False).cpu()
-                )
-            with disable_qwen4_rslora(model):
+        old_logp_cpu: torch.Tensor | None = None
+        if args.gspo_epochs > 1:
+            old_lp_chunks: list[torch.Tensor] = []
+            with torch.no_grad():
                 for mb_s in range(0, n_kept, args.microbatch_seqs):
                     mb_e = min(mb_s + args.microbatch_seqs, n_kept)
                     mb_ids = seq_ids_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
-                    ref_lp_chunks.append(
+                    old_lp_chunks.append(
                         compute_chunked_token_logprobs(model, mb_ids, need_grad=False).cpu()
                     )
-        old_logp_cpu = torch.cat(old_lp_chunks, dim=0)
+            old_logp_cpu = torch.cat(old_lp_chunks, dim=0)
+
+        ref_lp_chunks: list[torch.Tensor] = []
+        with torch.no_grad(), disable_qwen4_rslora(model):
+            for mb_s in range(0, n_kept, args.microbatch_seqs):
+                mb_e = min(mb_s + args.microbatch_seqs, n_kept)
+                mb_ids = seq_ids_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
+                ref_lp_chunks.append(
+                    compute_chunked_token_logprobs(model, mb_ids, need_grad=False).cpu()
+                )
         ref_logp_cpu = torch.cat(ref_lp_chunks, dim=0)
 
-        # 5. Multi-epoch GSPO updates (with cosine LR + FP32MasterOptimizer)
+        # 5. GSPO updates (with cosine LR + FP32MasterOptimizer)
         lr_mult = lr_schedule_multiplier(
             step - 1,
             args.max_steps,
@@ -859,11 +912,15 @@ def main() -> None:
                 weight = float(mb_e - mb_s) / float(n_kept)
                 mb_ids = seq_ids_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
                 mb_mask = comp_mask_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
-                mb_old = old_logp_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
                 mb_ref = ref_logp_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
                 mb_adv = adv_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
 
                 cur_lp = compute_chunked_token_logprobs(model, mb_ids, need_grad=True)
+                mb_old = (
+                    cur_lp.detach()
+                    if old_logp_cpu is None
+                    else old_logp_cpu[mb_s:mb_e].to("cuda", non_blocking=True)
+                )
                 loss, st = compute_gspo_sequence_loss(
                     cur_lp,
                     mb_old,
@@ -919,6 +976,57 @@ def main() -> None:
                 )
                 + "\n"
             )
+
+        if (
+            args.dev_eval_every > 0
+            and dev_keys
+            and (step % args.dev_eval_every == 0 or step == args.max_steps)
+        ):
+            model.eval()
+            model.config.use_cache = True
+            cur_dev = evaluate_suite(
+                model,
+                tokenizer,
+                dev_benchmarks,
+                bench_keys=dev_keys,
+                max_samples=args.dev_eval_samples,
+                batch_size=64,
+                max_new_tokens=96,
+            )
+            cur_all = float(cur_dev["mean_chrfpp_all"])
+            print(
+                f"[qwen4-gspo] Step {step} Micro-Dev (n={args.dev_eval_samples}): "
+                f"ALL={cur_all} | ->NAH={cur_dev['mean_chrfpp_to_nah']} "
+                f"(INALI={cur_dev['mean_chrfpp_to_nah_inali']}) | "
+                f"NAH->={cur_dev['mean_chrfpp_from_nah']}",
+                flush=True,
+            )
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "event": "micro_dev",
+                            "step": step,
+                            "all": cur_all,
+                            "to_nah": cur_dev["mean_chrfpp_to_nah"],
+                            "to_nah_inali": cur_dev["mean_chrfpp_to_nah_inali"],
+                            "from_nah": cur_dev["mean_chrfpp_from_nah"],
+                        }
+                    )
+                    + "\n"
+                )
+            if cur_all > best_dev_chrf:
+                best_dev_chrf = cur_all
+                save_qwen4_delta_checkpoint(
+                    model,
+                    args.output_dir / "best_dev_rl_delta",
+                    rl_cfg,
+                    {"step": step, "micro_dev_all": cur_all, "kl_mean": last_stats["kl_mean"]},
+                )
+                print(
+                    f"[qwen4-gspo] NEW BEST Micro-Dev ({cur_all}) -> best_dev_rl_delta",
+                    flush=True,
+                )
 
         if args.save_every > 0 and (step % args.save_every == 0 or step == args.max_steps):
             step_dir = args.output_dir / f"step_{step:04d}_rl_delta"
