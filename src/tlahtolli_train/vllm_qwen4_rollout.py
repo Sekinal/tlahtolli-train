@@ -408,6 +408,175 @@ def cmd_backtrans(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_ceiling(args: argparse.Namespace) -> None:
+    """Measure Greedy pass@1 vs. Unsupervised MBR@N vs. Oracle pass@N ceiling on dev."""
+    import sacrebleu
+
+    t0 = time.time()
+    llm, tokenizer, eos_ids = _build_vllm_engine(
+        args.model,
+        max_model_len=args.max_model_len,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        enable_lora=args.lora_dir is not None,
+        arch_override=args.arch_override,
+    )
+    benchmarks: dict[str, list[dict[str, str]]] = json.loads(
+        args.benchmarks.read_text(encoding="utf-8")
+    )
+    keys = [k for k in sorted(benchmarks) if "_dev_" in k]
+    all_rows: list[tuple[str, dict[str, str]]] = []
+    for k in keys:
+        rows = benchmarks[k][: args.dev_samples] if args.dev_samples > 0 else benchmarks[k]
+        all_rows.extend((k, r) for r in rows)
+
+    prompt_ids = _encode_prompts(
+        tokenizer,
+        [build_prompt(r) for _, r in all_rows],
+        reasoning_effort=args.reasoning_effort,
+    )
+    # 1. Greedy pass@1
+    g_outs = _vllm_generate_ids(
+        llm,
+        prompt_ids,
+        eos_ids=eos_ids,
+        max_tokens=args.max_new_tokens,
+        temperature=0.0,
+        n=1,
+        lora_dir=args.lora_dir,
+    )
+    # 2. Sampled N candidates for MBR@N and Oracle pass@N
+    s_outs = _vllm_generate_ids(
+        llm,
+        prompt_ids,
+        eos_ids=eos_ids,
+        max_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        n=args.num_samples,
+        lora_dir=args.lora_dir,
+    )
+
+    by_k: dict[str, dict[str, list[str]]] = {
+        k: {"refs": [], "greedy": [], "mbr": [], "oracle": [], "oracle_inali": []}
+        for k in keys
+    }
+    meta_by_k: dict[str, dict[str, str]] = {}
+
+    for (k, r), go, so in zip(all_rows, g_outs, s_outs, strict=True):
+        if k not in meta_by_k:
+            meta_by_k[k] = r
+        ref = r["tgt"]
+        g_pred = clean_generation(str(go.outputs[0].text))
+        cands = [clean_generation(str(o.text)) for o in so.outputs]
+        # Include greedy in the candidate pool for both MBR and Oracle
+        pool = [g_pred, *[c for c in cands if c]]
+        uniq_pool = list(dict.fromkeys(pool)) or [""]
+
+        # Unsupervised MBR: pick candidate maximizing mean pairwise sentence chrF++
+        best_mbr = uniq_pool[0]
+        if len(uniq_pool) > 1:
+            best_mbr_sc = -1.0
+            for cand in uniq_pool:
+                tot = sum(
+                    float(sacrebleu.sentence_chrf(cand, [other], word_order=2).score)
+                    for other in pool
+                )
+                if tot > best_mbr_sc:
+                    best_mbr_sc = tot
+                    best_mbr = cand
+
+        # Oracle pass@N (raw chrF++ and INALI chrF++)
+        best_or = max(
+            uniq_pool,
+            key=lambda c: float(sacrebleu.sentence_chrf(c, [ref], word_order=2).score),
+        )
+        if r["tgt_lang"] == "nah":
+            ref_in = to_inali_norm(ref)
+            best_or_in = max(
+                uniq_pool,
+                key=lambda c: float(
+                    sacrebleu.sentence_chrf(to_inali_norm(c), [ref_in], word_order=2).score
+                ),
+            )
+        else:
+            best_or_in = best_or
+
+        by_k[k]["refs"].append(ref)
+        by_k[k]["greedy"].append(g_pred)
+        by_k[k]["mbr"].append(best_mbr)
+        by_k[k]["oracle"].append(best_or)
+        by_k[k]["oracle_inali"].append(best_or_in)
+
+    report: dict[str, Any] = {"num_samples": args.num_samples, "splits": {}}
+    g_all: list[float] = []
+    m_all: list[float] = []
+    o_all: list[float] = []
+    oi_to_nah: list[float] = []
+    g_to_nah: list[float] = []
+    m_to_nah: list[float] = []
+    o_to_nah: list[float] = []
+    g_from_nah: list[float] = []
+    m_from_nah: list[float] = []
+    o_from_nah: list[float] = []
+
+    for k in keys:
+        refs = by_k[k]["refs"]
+        g_sc = float(sacrebleu.corpus_chrf(by_k[k]["greedy"], [refs], word_order=2).score)
+        m_sc = float(sacrebleu.corpus_chrf(by_k[k]["mbr"], [refs], word_order=2).score)
+        o_sc = float(sacrebleu.corpus_chrf(by_k[k]["oracle"], [refs], word_order=2).score)
+        is_to_nah = meta_by_k[k]["tgt_lang"] == "nah"
+        if is_to_nah:
+            rn = [to_inali_norm(x) for x in refs]
+            oi_sc = float(
+                sacrebleu.corpus_chrf(
+                    [to_inali_norm(x) for x in by_k[k]["oracle_inali"]], [rn], word_order=2
+                ).score
+            )
+            g_to_nah.append(g_sc)
+            m_to_nah.append(m_sc)
+            o_to_nah.append(o_sc)
+            oi_to_nah.append(oi_sc)
+        else:
+            oi_sc = o_sc
+            g_from_nah.append(g_sc)
+            m_from_nah.append(m_sc)
+            o_from_nah.append(o_sc)
+        g_all.append(g_sc)
+        m_all.append(m_sc)
+        o_all.append(o_sc)
+        report["splits"][k] = {
+            "greedy_pass1": round(g_sc, 2),
+            "mbr": round(m_sc, 2),
+            "oracle_passN": round(o_sc, 2),
+            "oracle_passN_inali": round(oi_sc, 2),
+        }
+        print(
+            f"  {k:34s} | pass@1={g_sc:5.2f} | MBR@{args.num_samples}={m_sc:5.2f} "
+            f"| Oracle@{args.num_samples}={o_sc:5.2f} (INALI={oi_sc:5.2f})",
+            flush=True,
+        )
+
+    def _avg(xs: list[float]) -> float:
+        return round(sum(xs) / max(1, len(xs)), 2)
+
+    report["summary"] = {
+        "all_pass1": _avg(g_all),
+        "all_mbr": _avg(m_all),
+        "all_oracle": _avg(o_all),
+        "to_nah_pass1": _avg(g_to_nah),
+        "to_nah_mbr": _avg(m_to_nah),
+        "to_nah_oracle": _avg(o_to_nah),
+        "to_nah_oracle_inali": _avg(oi_to_nah),
+        "from_nah_pass1": _avg(g_from_nah),
+        "from_nah_mbr": _avg(m_from_nah),
+        "from_nah_oracle": _avg(o_from_nah),
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[vllm-ceiling] SUMMARY: {report['summary']}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="High-throughput vLLM 0.35 Qwen4 worker.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -451,6 +620,21 @@ def main() -> None:
     p_bt.add_argument("--max-rows", type=int, default=0)
     p_bt.add_argument("--max-new-tokens", type=int, default=160)
 
+    p_ceil = sub.add_parser("ceiling")
+    _add_common(p_ceil)
+    p_ceil.add_argument(
+        "--benchmarks",
+        type=Path,
+        default=Path("/root/tlahtolli-train/data/mix_v3/eval_benchmarks.json"),
+    )
+    p_ceil.add_argument("--out-json", type=Path, required=True)
+    p_ceil.add_argument("--dev-samples", type=int, default=150)
+    p_ceil.add_argument("--num-samples", type=int, default=16)
+    p_ceil.add_argument("--temperature", type=float, default=0.8)
+    p_ceil.add_argument("--top-p", type=float, default=0.95)
+    p_ceil.add_argument("--max-new-tokens", type=int, default=160)
+    p_ceil.add_argument("--reasoning-effort", choices=["off", "low"], default="off")
+
     args = parser.parse_args()
     if args.cmd == "eval":
         cmd_eval(args)
@@ -458,6 +642,8 @@ def main() -> None:
         cmd_rollout(args)
     elif args.cmd == "backtrans":
         cmd_backtrans(args)
+    elif args.cmd == "ceiling":
+        cmd_ceiling(args)
 
 
 if __name__ == "__main__":
