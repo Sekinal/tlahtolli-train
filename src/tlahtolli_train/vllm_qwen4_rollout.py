@@ -115,28 +115,25 @@ def _vllm_generate_ids(
     return list(llm.generate(inputs, sp, **gen_kwargs))
 
 
-def cmd_eval(args: argparse.Namespace) -> None:
+def _run_eval_with_engine(
+    llm: Any,
+    tokenizer: Any,
+    eos_ids: list[int],
+    args: argparse.Namespace,
+) -> None:
     import sacrebleu
 
-    t0 = time.time()
-    llm, tokenizer, eos_ids = _build_vllm_engine(
-        args.model,
-        max_model_len=args.max_model_len,
-        gpu_memory_utilization=args.gpu_memory_utilization,
-        enable_lora=args.lora_dir is not None,
-        arch_override=args.arch_override,
-    )
-    print(f"[vllm-eval] Engine ready in {time.time() - t0:.1f}s (eos={eos_ids})", flush=True)
-
     # 1. Qualitative traces
-    if args.traces_out is not None:
+    if getattr(args, "traces_out", None) is not None:
         q_texts = [item["prompt"] for item in QUALITATIVE_PROMPTS]
         q_ids = _encode_prompts(tokenizer, q_texts, reasoning_effort=args.reasoning_effort)
         q_outs = _vllm_generate_ids(
             llm,
             q_ids,
             eos_ids=eos_ids,
-            max_tokens=args.max_new_tokens,
+            max_tokens=args.eval_max_new_tokens
+            if hasattr(args, "eval_max_new_tokens")
+            else args.max_new_tokens,
             temperature=0.0,
             lora_dir=args.lora_dir,
         )
@@ -164,13 +161,16 @@ def cmd_eval(args: argparse.Namespace) -> None:
     benchmarks: dict[str, list[dict[str, str]]] = json.loads(
         args.benchmarks.read_text(encoding="utf-8")
     )
+    eval_max_toks = (
+        args.eval_max_new_tokens if hasattr(args, "eval_max_new_tokens") else args.max_new_tokens
+    )
     runs: list[tuple[str, list[str], int, Path | None]] = [
         ("dev", [k for k in sorted(benchmarks) if "_dev_" in k], args.dev_samples, args.dev_out),
         (
             "test",
             [k for k in sorted(benchmarks) if "_test_" in k],
-            args.test_samples,
-            args.test_out,
+            getattr(args, "test_samples", 300),
+            getattr(args, "test_out", None),
         ),
     ]
     for split_name, keys, max_samples, out_path in runs:
@@ -189,7 +189,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
             llm,
             prompt_ids,
             eos_ids=eos_ids,
-            max_tokens=args.max_new_tokens,
+            max_tokens=eval_max_toks,
             temperature=0.0,
             lora_dir=args.lora_dir,
         )
@@ -275,13 +275,8 @@ def cmd_eval(args: argparse.Namespace) -> None:
         )
 
 
-def cmd_rollout(args: argparse.Namespace) -> None:
+def cmd_eval(args: argparse.Namespace) -> None:
     t0 = time.time()
-    prompts_raw: list[dict[str, Any]] = [
-        json.loads(line)
-        for line in args.prompts_jsonl.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
     llm, tokenizer, eos_ids = _build_vllm_engine(
         args.model,
         max_model_len=args.max_model_len,
@@ -289,6 +284,22 @@ def cmd_rollout(args: argparse.Namespace) -> None:
         enable_lora=args.lora_dir is not None,
         arch_override=args.arch_override,
     )
+    print(f"[vllm-eval] Engine ready in {time.time() - t0:.1f}s (eos={eos_ids})", flush=True)
+    _run_eval_with_engine(llm, tokenizer, eos_ids, args)
+
+
+def _run_rollout_with_engine(
+    llm: Any,
+    tokenizer: Any,
+    eos_ids: list[int],
+    args: argparse.Namespace,
+) -> None:
+    rt0 = time.time()
+    prompts_raw: list[dict[str, Any]] = [
+        json.loads(line)
+        for line in args.prompts_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     prompt_texts = [str(p["prompt_text"]) for p in prompts_raw]
     prompt_ids = _encode_prompts(tokenizer, prompt_texts, reasoning_effort=args.reasoning_effort)
     outs = _vllm_generate_ids(
@@ -319,12 +330,41 @@ def cmd_rollout(args: argparse.Namespace) -> None:
                     + "\n"
                 )
                 n_seqs += 1
-    dt = max(1e-6, time.time() - t0)
+    dt = max(1e-6, time.time() - rt0)
     print(
         f"[vllm-rollout] Generated {n_seqs:,} rollouts ({len(prompts_raw):,} prompts × "
         f"{args.group_size}) in {dt:.1f}s ({n_seqs / dt:.1f} seqs/s) -> {args.out_jsonl}",
         flush=True,
     )
+
+
+def cmd_rollout(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    llm, tokenizer, eos_ids = _build_vllm_engine(
+        args.model,
+        max_model_len=args.max_model_len,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        enable_lora=args.lora_dir is not None,
+        arch_override=args.arch_override,
+    )
+    print(f"[vllm-rollout] Engine ready in {time.time() - t0:.1f}s (eos={eos_ids})", flush=True)
+    _run_rollout_with_engine(llm, tokenizer, eos_ids, args)
+
+
+def cmd_rollout_and_eval(args: argparse.Namespace) -> None:
+    """Single-load vLLM worker: evaluate full dev + traces AND generate super-batch rollouts."""
+    t0 = time.time()
+    llm, tokenizer, eos_ids = _build_vllm_engine(
+        args.model,
+        max_model_len=args.max_model_len,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        enable_lora=args.lora_dir is not None,
+        arch_override=args.arch_override,
+    )
+    print(f"[vllm-combo] Engine ready in {time.time() - t0:.1f}s (eos={eos_ids})", flush=True)
+    if args.dev_out is not None or args.traces_out is not None:
+        _run_eval_with_engine(llm, tokenizer, eos_ids, args)
+    _run_rollout_with_engine(llm, tokenizer, eos_ids, args)
 
 
 def cmd_backtrans(args: argparse.Namespace) -> None:
@@ -635,11 +675,32 @@ def main() -> None:
     p_ceil.add_argument("--max-new-tokens", type=int, default=160)
     p_ceil.add_argument("--reasoning-effort", choices=["off", "low"], default="off")
 
+    p_combo = sub.add_parser("rollout-and-eval")
+    _add_common(p_combo)
+    p_combo.add_argument("--prompts-jsonl", type=Path, required=True)
+    p_combo.add_argument("--out-jsonl", type=Path, required=True)
+    p_combo.add_argument("--group-size", type=int, default=16)
+    p_combo.add_argument("--max-new-tokens", type=int, default=96)
+    p_combo.add_argument("--eval-max-new-tokens", type=int, default=160)
+    p_combo.add_argument("--temperature", type=float, default=0.85)
+    p_combo.add_argument("--top-p", type=float, default=0.95)
+    p_combo.add_argument("--reasoning-effort", choices=["off", "low"], default="off")
+    p_combo.add_argument(
+        "--benchmarks",
+        type=Path,
+        default=Path("/root/tlahtolli-train/data/mix_v3/eval_benchmarks.json"),
+    )
+    p_combo.add_argument("--traces-out", type=Path, default=None)
+    p_combo.add_argument("--dev-out", type=Path, default=None)
+    p_combo.add_argument("--dev-samples", type=int, default=150)
+
     args = parser.parse_args()
     if args.cmd == "eval":
         cmd_eval(args)
     elif args.cmd == "rollout":
         cmd_rollout(args)
+    elif args.cmd == "rollout-and-eval":
+        cmd_rollout_and_eval(args)
     elif args.cmd == "backtrans":
         cmd_backtrans(args)
     elif args.cmd == "ceiling":

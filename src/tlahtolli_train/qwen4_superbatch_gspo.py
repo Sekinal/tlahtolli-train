@@ -33,6 +33,7 @@ from tlahtolli_train.qwen4_engine import (
     disable_qwen4_rslora,
     load_qwen4_delta_checkpoint,
     load_qwen4_text_lm,
+    merge_qwen4_moe_rslora,
     save_qwen4_delta_checkpoint,
 )
 from tlahtolli_train.qwen4_gspo import (
@@ -209,8 +210,8 @@ def cmd_train_round(args: argparse.Namespace) -> None:
         ple_on_gpu=args.ple_on_gpu,
     )
     rl_cfg = Qwen4AdapterConfig(
-        r_expert=0,
-        alpha_expert=0.0,
+        r_expert=args.rl_r_expert,
+        alpha_expert=args.rl_alpha_expert,
         r_dense=args.rl_r_dense,
         alpha_dense=args.rl_alpha_dense,
         dropout=0.0,
@@ -375,12 +376,6 @@ def cmd_train_round(args: argparse.Namespace) -> None:
     save_qwen4_delta_checkpoint(
         model, args.output_dir / f"round_{args.round_idx:03d}_delta", rl_cfg, meta
     )
-    export_peft_rslora_for_vllm(
-        model,
-        args.output_dir / "latest_peft",
-        r_dense=args.rl_r_dense,
-        alpha_dense=args.rl_alpha_dense,
-    )
     torch.save(
         {
             "optimizers": [o.state_dict() for o in opt.optimizers],
@@ -389,6 +384,35 @@ def cmd_train_round(args: argparse.Namespace) -> None:
         opt_state_path,
     )
 
+    if args.merge_for_vllm:
+        import shutil
+
+        mt0 = time.time()
+        live_dir = args.output_dir / "live_merged"
+        live_dir.mkdir(parents=True, exist_ok=True)
+        for old_f in live_dir.glob("*.safetensors*"):
+            old_f.unlink()
+        merge_qwen4_moe_rslora(model)
+        if hasattr(model.config, "output_router_logits"):
+            model.config.output_router_logits = False
+        model.save_pretrained(live_dir, safe_serialization=True)
+        tokenizer.save_pretrained(live_dir)
+        base_dir = Path(args.model)
+        if base_dir.is_dir():
+            for py_f in base_dir.glob("*.py"):
+                dst = live_dir / py_f.name
+                if not dst.exists():
+                    shutil.copy2(py_f, dst)
+        export_msg = f"merged live_merged/ in {time.time() - mt0:.1f}s"
+    else:
+        export_peft_rslora_for_vllm(
+            model,
+            args.output_dir / "latest_peft",
+            r_dense=args.rl_r_dense,
+            alpha_dense=args.rl_alpha_dense,
+        )
+        export_msg = "exported latest_peft/"
+
     log_path = args.output_dir / "superbatch_metrics.jsonl"
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"event": "train_round", **meta}) + "\n")
@@ -396,7 +420,7 @@ def cmd_train_round(args: argparse.Namespace) -> None:
     print(
         f"[superbatch-train] Round {args.round_idx} DONE in {time.time() - t0:.1f}s | "
         f"updates={n_upd} kl={mean_kl:.4f} clip={mean_clip:.2%} gnorm={mean_gnorm:.3f} | "
-        f"exported latest_peft/",
+        f"{export_msg}",
         flush=True,
     )
 
@@ -415,6 +439,8 @@ def cmd_orchestrate(args: argparse.Namespace) -> None:
         msg = "Empty RL prompt pool!"
         raise RuntimeError(msg)
     print(f"[superbatch] Curated {len(pool):,} zero-leakage living prompts.", flush=True)
+
+    import shutil
 
     best_dev_all = -1.0
     cursor = 0
@@ -443,41 +469,110 @@ def cmd_orchestrate(args: argparse.Namespace) -> None:
                     + "\n"
                 )
 
+        live_merged = args.output_dir / "live_merged"
         peft_dir = args.output_dir / "latest_peft"
+        use_merged = args.merge_for_vllm and (live_merged / "config.json").exists()
+        active_model = str(live_merged) if use_merged else args.model
         lora_args = (
-            ["--lora-dir", str(peft_dir)] if (peft_dir / "adapter_config.json").exists() else []
+            []
+            if args.merge_for_vllm
+            else (
+                ["--lora-dir", str(peft_dir)] if (peft_dir / "adapter_config.json").exists() else []
+            )
         )
 
-        # Phase A: vLLM Super-Batch Rollout Generation
-        roll_cmd = [
-            str(args.vllm_python),
-            "-u",
-            "-m",
-            "tlahtolli_train.vllm_qwen4_rollout",
-            "rollout",
-            "--model",
-            args.model,
-            "--prompts-jsonl",
-            str(prompts_jsonl),
-            "--out-jsonl",
-            str(rollouts_jsonl),
-            "--group-size",
-            str(args.group_size),
-            "--max-new-tokens",
-            str(args.max_new_tokens),
-            "--temperature",
-            str(args.temperature),
-            "--top-p",
-            str(args.top_p),
-            "--reasoning-effort",
-            args.reasoning_effort,
-            *lora_args,
-        ]
-        print(
-            f"[superbatch] === Round {r_idx}/{args.num_rounds}: Phase A (vLLM rollout) ===",
-            flush=True,
+        # Phase A (+ bundled Phase C dev eval of previous round when `--merge-for-vllm` is active!)
+        prev_r = r_idx - 1
+        bundle_eval = (
+            args.merge_for_vllm
+            and prev_r >= 1
+            and args.eval_every > 0
+            and (prev_r % args.eval_every == 0)
         )
-        subprocess.run(roll_cmd, check=True)
+        if bundle_eval:
+            prev_dev_out = args.output_dir / f"round_{prev_r:03d}_dev.json"
+            prev_traces_out = args.output_dir / f"round_{prev_r:03d}_traces.json"
+            roll_cmd = [
+                str(args.vllm_python),
+                "-u",
+                "-m",
+                "tlahtolli_train.vllm_qwen4_rollout",
+                "rollout-and-eval",
+                "--model",
+                active_model,
+                "--prompts-jsonl",
+                str(prompts_jsonl),
+                "--out-jsonl",
+                str(rollouts_jsonl),
+                "--group-size",
+                str(args.group_size),
+                "--max-new-tokens",
+                str(args.max_new_tokens),
+                "--eval-max-new-tokens",
+                str(max(160, args.max_new_tokens)),
+                "--temperature",
+                str(args.temperature),
+                "--top-p",
+                str(args.top_p),
+                "--reasoning-effort",
+                args.reasoning_effort,
+                "--benchmarks",
+                str(args.benchmarks),
+                "--dev-out",
+                str(prev_dev_out),
+                "--traces-out",
+                str(prev_traces_out),
+                "--dev-samples",
+                str(args.dev_samples),
+            ]
+            print(
+                f"[superbatch] === Round {r_idx}/{args.num_rounds}: "
+                f"Phase A+C (vLLM eval R{prev_r} + rollout R{r_idx}) ===",
+                flush=True,
+            )
+            subprocess.run(roll_cmd, check=True)
+            dev_summary = json.loads(prev_dev_out.read_text(encoding="utf-8"))
+            cur_all = float(dev_summary["mean_chrfpp_all"])
+            if cur_all > best_dev_all:
+                best_dev_all = cur_all
+                best_delta = args.output_dir / "best_dev_delta"
+                if best_delta.exists():
+                    shutil.rmtree(best_delta)
+                shutil.copytree(args.output_dir / f"round_{prev_r:03d}_delta", best_delta)
+                print(
+                    f"[superbatch] NEW BEST FULL DEV R{prev_r} ({cur_all}) -> {best_delta}",
+                    flush=True,
+                )
+        else:
+            roll_cmd = [
+                str(args.vllm_python),
+                "-u",
+                "-m",
+                "tlahtolli_train.vllm_qwen4_rollout",
+                "rollout",
+                "--model",
+                active_model,
+                "--prompts-jsonl",
+                str(prompts_jsonl),
+                "--out-jsonl",
+                str(rollouts_jsonl),
+                "--group-size",
+                str(args.group_size),
+                "--max-new-tokens",
+                str(args.max_new_tokens),
+                "--temperature",
+                str(args.temperature),
+                "--top-p",
+                str(args.top_p),
+                "--reasoning-effort",
+                args.reasoning_effort,
+                *lora_args,
+            ]
+            print(
+                f"[superbatch] === Round {r_idx}/{args.num_rounds}: Phase A (vLLM rollout) ===",
+                flush=True,
+            )
+            subprocess.run(roll_cmd, check=True)
 
         # Phase B: PyTorch F.grouped_mm Mini-Batch GSPO Updates
         train_cmd = [
@@ -506,6 +601,10 @@ def cmd_orchestrate(args: argparse.Namespace) -> None:
             str(args.rl_r_dense),
             "--rl-alpha-dense",
             str(args.rl_alpha_dense),
+            "--rl-r-expert",
+            str(args.rl_r_expert),
+            "--rl-alpha-expert",
+            str(args.rl_alpha_expert),
             "--lr",
             str(args.lr),
             "--eps-low",
@@ -521,6 +620,7 @@ def cmd_orchestrate(args: argparse.Namespace) -> None:
             "--seed",
             str(args.seed),
             *(["--ple-on-gpu"] if args.ple_on_gpu else []),
+            *(["--merge-for-vllm"] if args.merge_for_vllm else []),
         ]
         print(
             f"[superbatch] === Round {r_idx}/{args.num_rounds}: Phase B (GSPO train) ===",
@@ -528,10 +628,16 @@ def cmd_orchestrate(args: argparse.Namespace) -> None:
         )
         subprocess.run(train_cmd, check=True)
 
-        # Phase C (every eval_every rounds): Full vLLM Zero-Leakage Dev Eval + Live Traces (~35s!)
-        if args.eval_every > 0 and (r_idx % args.eval_every == 0 or r_idx == args.num_rounds):
+        # Phase C: Standalone eval on final round (or every eval_every rounds when not bundled)
+        need_post_eval = args.eval_every > 0 and (
+            (not args.merge_for_vllm and (r_idx % args.eval_every == 0 or r_idx == args.num_rounds))
+            or (args.merge_for_vllm and r_idx == args.num_rounds)
+        )
+        if need_post_eval:
             dev_out = args.output_dir / f"round_{r_idx:03d}_dev.json"
             traces_out = args.output_dir / f"round_{r_idx:03d}_traces.json"
+            eval_model = str(live_merged) if args.merge_for_vllm else args.model
+            eval_lora = [] if args.merge_for_vllm else ["--lora-dir", str(peft_dir)]
             eval_cmd = [
                 str(args.vllm_python),
                 "-u",
@@ -539,9 +645,8 @@ def cmd_orchestrate(args: argparse.Namespace) -> None:
                 "tlahtolli_train.vllm_qwen4_rollout",
                 "eval",
                 "--model",
-                args.model,
-                "--lora-dir",
-                str(args.output_dir / "latest_peft"),
+                eval_model,
+                *eval_lora,
                 "--benchmarks",
                 str(args.benchmarks),
                 "--traces-out",
@@ -561,16 +666,24 @@ def cmd_orchestrate(args: argparse.Namespace) -> None:
             cur_all = float(dev_summary["mean_chrfpp_all"])
             if cur_all > best_dev_all:
                 best_dev_all = cur_all
-                import shutil
-
-                best_peft = args.output_dir / "best_dev_peft"
-                if best_peft.exists():
-                    shutil.rmtree(best_peft)
-                shutil.copytree(args.output_dir / "latest_peft", best_peft)
-                print(
-                    f"[superbatch] NEW BEST FULL DEV ({cur_all}) -> {best_peft}",
-                    flush=True,
-                )
+                if args.merge_for_vllm:
+                    best_delta = args.output_dir / "best_dev_delta"
+                    if best_delta.exists():
+                        shutil.rmtree(best_delta)
+                    shutil.copytree(args.output_dir / f"round_{r_idx:03d}_delta", best_delta)
+                    print(
+                        f"[superbatch] NEW BEST FULL DEV R{r_idx} ({cur_all}) -> {best_delta}",
+                        flush=True,
+                    )
+                else:
+                    best_peft = args.output_dir / "best_dev_peft"
+                    if best_peft.exists():
+                        shutil.rmtree(best_peft)
+                    shutil.copytree(args.output_dir / "latest_peft", best_peft)
+                    print(
+                        f"[superbatch] NEW BEST FULL DEV ({cur_all}) -> {best_peft}",
+                        flush=True,
+                    )
 
         print(
             f"[superbatch] Round {r_idx}/{args.num_rounds} total elapsed: "
@@ -594,6 +707,8 @@ def main() -> None:
     p_tr.add_argument("--microbatch-seqs", type=int, default=16)
     p_tr.add_argument("--rl-r-dense", type=int, default=64)
     p_tr.add_argument("--rl-alpha-dense", type=float, default=128.0)
+    p_tr.add_argument("--rl-r-expert", type=int, default=0)
+    p_tr.add_argument("--rl-alpha-expert", type=float, default=0.0)
     p_tr.add_argument("--lr", type=float, default=1.5e-5)
     p_tr.add_argument("--eps-low", type=float, default=0.015)
     p_tr.add_argument("--eps-high", type=float, default=0.025)
@@ -602,6 +717,7 @@ def main() -> None:
     p_tr.add_argument("--reasoning-effort", choices=["off", "low"], default="off")
     p_tr.add_argument("--seed", type=int, default=42)
     p_tr.add_argument("--ple-on-gpu", action="store_true")
+    p_tr.add_argument("--merge-for-vllm", action="store_true")
 
     p_or = sub.add_parser("run")
     p_or.add_argument("--model", type=str, required=True)
@@ -621,6 +737,8 @@ def main() -> None:
     p_or.add_argument("--microbatch-seqs", type=int, default=16)
     p_or.add_argument("--rl-r-dense", type=int, default=64)
     p_or.add_argument("--rl-alpha-dense", type=float, default=128.0)
+    p_or.add_argument("--rl-r-expert", type=int, default=0)
+    p_or.add_argument("--rl-alpha-expert", type=float, default=0.0)
     p_or.add_argument("--max-prompts", type=int, default=12000)
     p_or.add_argument("--max-new-tokens", type=int, default=96)
     p_or.add_argument("--temperature", type=float, default=0.85)
@@ -635,6 +753,7 @@ def main() -> None:
     p_or.add_argument("--reasoning-effort", choices=["off", "low"], default="off")
     p_or.add_argument("--seed", type=int, default=42)
     p_or.add_argument("--ple-on-gpu", action="store_true")
+    p_or.add_argument("--merge-for-vllm", action="store_true")
 
     args = parser.parse_args()
     if args.cmd == "train-round":
