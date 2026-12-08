@@ -136,3 +136,30 @@ def test_disable_qwen4_rslora_exact_ref_toggle() -> None:
     with torch.no_grad():
         restored_y = wrapped(x).clone()
     assert torch.allclose(restored_y, adapted_y, atol=1e-6)
+
+
+def test_r1_think_rollout_scoring() -> None:
+    pytest.importorskip("sacrebleu")
+    from tlahtolli_train.qwen4_superbatch_gspo import score_r1_rollout
+
+    unclosed = score_r1_rollout(
+        "Let me analyze ajaka-tlakatl...",
+        src_text="ajakatlakatl",
+        reference="el hombre del viento",
+        src_lang="nah",
+        tgt_lang="es",
+        variant="nhe",
+        reasoning_effort="low",
+    )
+    assert unclosed["total"] == 0.0
+
+    closed = score_r1_rollout(
+        "ajaka = viento, tlakatl = hombre.\n</think>\nel hombre del viento",
+        src_text="ajakatlakatl",
+        reference="el hombre del viento",
+        src_lang="nah",
+        tgt_lang="es",
+        variant="nhe",
+        reasoning_effort="low",
+    )
+    assert closed["total"] > 0.90
