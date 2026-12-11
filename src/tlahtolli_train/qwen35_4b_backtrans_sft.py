@@ -409,7 +409,10 @@ def run_sft_flywheel(args: argparse.Namespace) -> None:
                         dim=1
                     ).clamp_min(1.0)
                     margin = pos_seq_lp - neg_seq_lp
-                    c_loss = torch.nn.functional.softplus(args.contrastive_margin - margin).mean()
+                    tau = 0.10
+                    c_loss = (
+                        tau * torch.nn.functional.softplus((args.contrastive_margin - margin) / tau)
+                    ).mean()
                     total_loss = nll + args.contrastive_weight * c_loss
                 (total_loss / float(grad_accum)).backward()
                 loss_acc += float(total_loss.detach().item()) / float(grad_accum)
@@ -486,7 +489,7 @@ def main() -> None:
     p_sft.add_argument("--triples-parquet", type=Path, default=None)
     p_sft.add_argument("--include-triple-reverse", action="store_true")
     p_sft.add_argument("--contrastive-weight", type=float, default=0.0)
-    p_sft.add_argument("--contrastive-margin", type=float, default=1.0)
+    p_sft.add_argument("--contrastive-margin", type=float, default=0.08)
     p_sft.add_argument("--sft-parquet", type=Path, required=True)
     p_sft.add_argument("--benchmarks", type=Path, required=True)
     p_sft.add_argument("--output-dir", type=Path, required=True)
