@@ -175,7 +175,7 @@ def _byt5_byte_logprobs(
             tok_nll = F.cross_entropy(
                 logits.float().transpose(1, 2), labels, ignore_index=-100, reduction="none"
             )
-            sum_lp = -(tok_nll.sum(dim=-1)).cpu().tolist()
+            sum_lp = (-tok_nll.sum(dim=-1)).cpu().tolist()
             for row_i, val in enumerate(sum_lp):
                 orig_idx = idxs[row_i]
                 nbytes = max(1, len(pairs[orig_idx][1].encode("utf-8")))

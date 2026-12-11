@@ -66,6 +66,35 @@ def clean_generation(text: str) -> str:
     return lines[0] if lines else ""
 
 
+def score_predictions(
+    preds: list[str],
+    refs: list[str],
+    *,
+    is_nah_target: bool = True,
+) -> dict[str, float]:
+    """Compute exact corpus chrF, chrF++, INALI-normalized chrF++, and BLEU."""
+    import sacrebleu
+
+    chrf_wo0 = sacrebleu.corpus_chrf(preds, [refs], word_order=0).score
+    chrf_raw = sacrebleu.corpus_chrf(preds, [refs], word_order=2).score
+    bleu_raw = sacrebleu.corpus_bleu(preds, [refs]).score
+    if is_nah_target:
+        preds_norm = [to_inali_norm(p) for p in preds]
+        refs_norm = [to_inali_norm(r) for r in refs]
+        chrf_inali = sacrebleu.corpus_chrf(preds_norm, [refs_norm], word_order=2).score
+        chrf_wo0_inali = sacrebleu.corpus_chrf(preds_norm, [refs_norm], word_order=0).score
+    else:
+        chrf_inali = chrf_raw
+        chrf_wo0_inali = chrf_wo0
+    return {
+        "chrf_wo0": round(chrf_wo0, 2),
+        "chrf_wo0_inali": round(chrf_wo0_inali, 2),
+        "chrfpp": round(chrf_raw, 2),
+        "chrfpp_inali": round(chrf_inali, 2),
+        "bleu": round(bleu_raw, 2),
+    }
+
+
 def evaluate_suite(
     model: Any,
     tokenizer: Any,
