@@ -28,7 +28,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-from tlahtolli_train.b300_engine import build_frontier_optimizers, lr_schedule_multiplier
+from tlahtolli_train.b300_engine import (
+    build_frontier_optimizers,
+    lr_schedule_multiplier,
+    patch_qwen35_frontier_kernels,
+)
 from tlahtolli_train.eval_chrf import evaluate_suite
 from tlahtolli_train.qwen4_engine import get_rslora_classes
 from tlahtolli_train.qwen4_gspo import (
@@ -71,7 +75,12 @@ def _set_use_cache(model: Any, enabled: bool) -> None:
             text_cfg.use_cache = enabled
 
 
-def load_qwen35_4b(model_name: str, *, device: str = "cuda:0") -> tuple[Any, Any]:
+def load_qwen35_4b(
+    model_name: str,
+    *,
+    device: str = "cuda:0",
+    grad_ckpt: bool = True,
+) -> tuple[Any, Any]:
     import torch
     from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 
@@ -81,20 +90,40 @@ def load_qwen35_4b(model_name: str, *, device: str = "cuda:0") -> tuple[Any, Any
 
     try:
         model = AutoModelForImageTextToText.from_pretrained(
-            model_name, dtype=torch.bfloat16, trust_remote_code=True
+            model_name,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            use_kernels=False,
+            trust_remote_code=True,
         )
     except Exception:
         model = AutoModelForCausalLM.from_pretrained(
-            model_name, dtype=torch.bfloat16, trust_remote_code=True
+            model_name,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            trust_remote_code=True,
         )
     model = model.to(device)
+    try:
+        kinfo = patch_qwen35_frontier_kernels(
+            model,
+            precision="bf16",
+            use_compile=False,
+            use_fla_conv=True,
+            use_fla_norm=True,
+            use_liger_ce=False,
+        )
+        print(f"[4b-gspo] Patched FLA Triton kernels: {kinfo}", flush=True)
+    except Exception as exc:
+        print(f"[4b-gspo] FLA kernel patch skipped ({exc}); using SDPA fallback.", flush=True)
+
     _set_use_cache(model, False)
     if hasattr(model, "generation_config") and model.generation_config is not None:
         model.generation_config.do_sample = False
         model.generation_config.temperature = None
         model.generation_config.top_p = None
         model.generation_config.top_k = None
-    if hasattr(model, "gradient_checkpointing_enable"):
+    if grad_ckpt and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     return model, tokenizer
 
@@ -216,9 +245,11 @@ def compute_4b_chunked_token_logprobs(
     model: Any,
     input_ids: Any,
     *,
+    token_mask: Any = None,
     chunk_tokens: int = 1024,
     need_grad: bool = True,
 ) -> Any:
+    """Compute exact per-token log-probabilities `(B, T-1)`, projecting ONLY active tokens."""
     import torch
     import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint
@@ -235,7 +266,6 @@ def compute_4b_chunked_token_logprobs(
     bsz, seq_m1, hdim = hidden.shape
     flat_h = hidden.reshape(-1, hdim)
     flat_t = targets.reshape(-1)
-    n_tok = int(flat_t.shape[0])
     w = lm_head.weight
     b = lm_head.bias
 
@@ -243,16 +273,35 @@ def compute_4b_chunked_token_logprobs(
         logits = F.linear(hc, w, b).float()
         return F.log_softmax(logits, dim=-1).gather(-1, tc.unsqueeze(-1)).squeeze(-1)
 
+    if token_mask is not None:
+        flat_mask = token_mask.reshape(-1) > 0.5
+        active_idx = torch.nonzero(flat_mask, as_tuple=False).squeeze(-1)
+        if active_idx.numel() == 0:
+            return torch.zeros((bsz, seq_m1), dtype=torch.float32, device=input_ids.device)
+        sel_h = flat_h.index_select(0, active_idx)
+        sel_t = flat_t.index_select(0, active_idx)
+    else:
+        active_idx = None
+        sel_h = flat_h
+        sel_t = flat_t
+
+    n_tok = int(sel_t.shape[0])
     chunks: list[torch.Tensor] = []
     for s in range(0, n_tok, chunk_tokens):
         e = min(s + chunk_tokens, n_tok)
-        hc, tc = flat_h[s:e], flat_t[s:e]
+        hc, tc = sel_h[s:e], sel_t[s:e]
         if need_grad and hc.requires_grad:
             lp = checkpoint(_chunk_lp, hc, tc, use_reentrant=False)
         else:
             lp = _chunk_lp(hc, tc)
         chunks.append(lp)
-    return torch.cat(chunks, dim=0).reshape(bsz, seq_m1)
+    active_lp = torch.cat(chunks, dim=0)
+
+    if active_idx is None:
+        return active_lp.reshape(bsz, seq_m1)
+    full_lp = torch.zeros(bsz * seq_m1, dtype=active_lp.dtype, device=active_lp.device)
+    full_lp = full_lp.scatter(0, active_idx, active_lp)
+    return full_lp.reshape(bsz, seq_m1)
 
 
 def _render_4b_prompt_ids(tokenizer: Any, prompt_text: str) -> list[int]:
@@ -315,7 +364,10 @@ def main() -> None:
     parser.add_argument("--total-steps", type=int, default=160)
     parser.add_argument("--prompts-per-step", type=int, default=16)
     parser.add_argument("--group-size", type=int, default=16)
-    parser.add_argument("--microbatch-seqs", type=int, default=16)
+    parser.add_argument("--microbatch-seqs", type=int, default=32)
+    parser.add_argument("--eval-batch-size", type=int, default=64)
+    parser.add_argument("--no-grad-ckpt", action="store_true")
+    parser.add_argument("--pool-cache", type=Path, default=None)
     parser.add_argument("--max-new-tokens", type=int, default=96)
     parser.add_argument("--temperature", type=float, default=0.85)
     parser.add_argument("--top-p", type=float, default=0.95)
@@ -339,20 +391,46 @@ def main() -> None:
     log_path = args.output_dir / "gspo_4b_metrics.jsonl"
 
     t0 = time.time()
-    pool = build_zero_leakage_rl_pool(
-        args.sft_parquet,
-        args.extra_sft_parquet,
-        args.benchmarks,
-        max_prompts=36000,
-        seed=args.seed,
-    )
-    pool = _rebalance_to_nah(pool, to_nah_ratio=args.to_nah_ratio, seed=args.seed)
+    if args.pool_cache is not None and args.pool_cache.exists():
+        raw_pool = json.loads(args.pool_cache.read_text(encoding="utf-8"))
+        pool = [RLPromptItem(**item) for item in raw_pool]
+    else:
+        pool = build_zero_leakage_rl_pool(
+            args.sft_parquet,
+            args.extra_sft_parquet,
+            args.benchmarks,
+            max_prompts=36000,
+            seed=args.seed,
+        )
+        pool = _rebalance_to_nah(pool, to_nah_ratio=args.to_nah_ratio, seed=args.seed)
+        if args.pool_cache is not None:
+            args.pool_cache.parent.mkdir(parents=True, exist_ok=True)
+            args.pool_cache.write_text(
+                json.dumps(
+                    [
+                        {
+                            "prompt_text": p.prompt_text,
+                            "src_text": p.src_text,
+                            "reference": p.reference,
+                            "src_lang": p.src_lang,
+                            "tgt_lang": p.tgt_lang,
+                            "variant": p.variant,
+                            "source_name": p.source_name,
+                        }
+                        for p in pool
+                    ],
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
     print(
         f"[4b-gspo] Curated {len(pool):,} zero-leakage prompts (to_nah={args.to_nah_ratio:.0%}).",
         flush=True,
     )
 
-    model, tokenizer = load_qwen35_4b(args.model, device="cuda:0")
+    model, tokenizer = load_qwen35_4b(
+        args.model, device="cuda:0", grad_ckpt=not args.no_grad_ckpt
+    )
     stats = apply_4b_rslora(model, r=args.r, alpha=args.alpha)
     print(f"[4b-gspo] Loaded {args.model} | rsLoRA={stats} in {time.time() - t0:.1f}s", flush=True)
 
@@ -501,9 +579,13 @@ def main() -> None:
             mb_mask_g = mb_mask.to("cuda", non_blocking=True)
 
             with torch.no_grad(), disable_4b_rslora(model):
-                ref_lp = compute_4b_chunked_token_logprobs(model, mb_ids_g, need_grad=False)
+                ref_lp = compute_4b_chunked_token_logprobs(
+                    model, mb_ids_g, token_mask=mb_mask_g, need_grad=False
+                )
 
-            cur_lp = compute_4b_chunked_token_logprobs(model, mb_ids_g, need_grad=True)
+            cur_lp = compute_4b_chunked_token_logprobs(
+                model, mb_ids_g, token_mask=mb_mask_g, need_grad=True
+            )
             loss, st = compute_gspo_sequence_loss(
                 cur_lp,
                 cur_lp.detach(),
@@ -553,7 +635,7 @@ def main() -> None:
                 benchmarks_data,
                 bench_keys=dev_keys,
                 max_samples=args.dev_samples,
-                batch_size=32,
+                batch_size=args.eval_batch_size,
                 max_new_tokens=160,
             )
             dev_summary["model"] = f"{args.model}@step{step}"
