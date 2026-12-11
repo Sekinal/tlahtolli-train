@@ -10,6 +10,11 @@ from tlahtolli_train.qwen35_4b_frontier_rl import (
     compute_cispo_loss,
     compute_morph_mbr_group_rewards,
 )
+from tlahtolli_train.qwen35_4b_glm_ppo import (
+    compute_gae_advantages_and_returns,
+    compute_glm_ppo_loss,
+    compute_token_level_pbrs_rewards,
+)
 
 
 def test_mbr_and_oracle_selectors() -> None:
@@ -83,3 +88,56 @@ def test_cispo_and_luffy_loss_gradients_finite() -> None:
     # Masked pad token must have zero gradient
     assert float(cur_lp.grad[1, 2].item()) == 0.0
     assert stats["kl_mean"] >= 0.0
+
+
+def test_pbrs_telescopes_exactly_to_terminal_reward() -> None:
+    class _DummyTok:
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            _ = skip_special_tokens
+            vocab = {1: "Ni", 2: "mitz", 3: "tlazohtla", 4: " miac."}
+            return "".join(vocab[i] for i in ids)
+
+    item = RLPromptItem(
+        prompt_text="Traduce.\nTe quiero mucho.",
+        src_text="Te quiero mucho.",
+        reference="Nimitztlazohtla miac.",
+        src_lang="es",
+        tgt_lang="nah",
+        variant="nhe",
+        source_name="test",
+    )
+    rews = compute_token_level_pbrs_rewards(
+        _DummyTok(), [1, 2, 3, 4], item=item, terminal_reward=0.84, pbrs_scale=0.30
+    )
+    assert len(rews) == 4
+    assert sum(rews) == pytest.approx(0.84, abs=1e-6)
+    # Matching prefix tokens should receive positive shaping reward!
+    assert rews[2] > 0.0
+
+
+def test_glm_ppo_gae_and_icepop_loss() -> None:
+    torch = pytest.importorskip("torch")
+    rews = torch.tensor([[0.1, 0.2, 0.5, 0.0]], dtype=torch.float32)
+    vals = torch.tensor([[0.4, 0.5, 0.6, 0.9]], dtype=torch.float32)
+    mask = torch.tensor([[1.0, 1.0, 1.0, 0.0]], dtype=torch.float32)
+    adv, ret = compute_gae_advantages_and_returns(rews, vals, mask, gamma=1.0, gae_lambda=0.95)
+    assert float(adv[0, 3].item()) == 0.0
+    assert float(ret[0, 3].item()) == 0.0
+    # Terminal step t=2: delta_2 = 0.5 - 0.6 = -0.1, return_2 = 0.5
+    assert float(ret[0, 2].item()) == pytest.approx(0.5, abs=1e-5)
+
+    cur_lp = torch.tensor([[-0.5, -0.8, -1.0, -2.0]], dtype=torch.float32, requires_grad=True)
+    # Make token 1 an extreme IcePop outlier (ratio = exp(2.0) = 7.39 > 2.0)!
+    old_lp = torch.tensor([[-0.5, -2.8, -1.0, -2.0]], dtype=torch.float32)
+    ref_lp = old_lp.clone()
+    cur_v = torch.tensor([[0.45, 0.55, 0.55, 0.9]], dtype=torch.float32, requires_grad=True)
+    a_loss, c_loss, st = compute_glm_ppo_loss(
+        cur_lp, old_lp, ref_lp, cur_v, vals, adv, ret, mask, beta_kl=0.0, actor_enabled=True
+    )
+    (a_loss + c_loss).backward()
+    assert torch.isfinite(a_loss)
+    assert torch.isfinite(c_loss)
+    assert st["icepop_drop"] > 0.2  # outlier token 1 masked by IcePop!
+    assert cur_lp.grad is not None
+    assert float(cur_lp.grad[0, 1].item()) == 0.0
+
