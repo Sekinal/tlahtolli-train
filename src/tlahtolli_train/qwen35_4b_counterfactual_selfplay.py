@@ -372,7 +372,7 @@ def main() -> None:
             rdicts = compute_morph_mbr_group_rewards(
                 group_txts[i], item=item, use_mbr_bonus=True
             )
-            rewards = [float(d["reward"]) for d in rdicts]
+            rewards = [float(d["total"]) for d in rdicts]
             all_r.extend(rewards)
             advs, _ = compute_dr_grpo_advantages(rewards, group_size=g)
             if max(abs(a) for a in advs) >= 1e-4:
