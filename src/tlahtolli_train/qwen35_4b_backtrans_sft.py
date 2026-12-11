@@ -241,12 +241,46 @@ def run_sft_flywheel(args: argparse.Namespace) -> None:
     # 1. Load Zero-Synthetic-Nahuatl Back-Translation pairs (ES/EN -> real NAH)
     bt_df = pl.read_parquet(args.bt_parquet)
     examples: list[tuple[str, str]] = []
+    bt_cols = set(bt_df.columns)
     for row in bt_df.iter_rows(named=True):
-        p = str(row["prompt"] or "").strip()
-        r = str(row["response"] or "").strip()
+        if "prompt" in bt_cols and "response" in bt_cols:
+            p = str(row["prompt"] or "").strip()
+            r = str(row["response"] or "").strip()
+        else:
+            src_t = str(row.get("src_text") or "").strip()
+            r = str(row.get("nah_text") or "").strip()
+            sl = str(row.get("src_lang") or "es").strip().lower()
+            var = str(row.get("variant") or "unknown").strip().lower()
+            if not src_t or not r:
+                continue
+            p = build_prompt({"src": src_t, "src_lang": sl, "tgt_lang": "nah", "variant": var})
         if p and r and dedup_key(r) not in banned:
             examples.append((p, r))
     n_bt = len(examples)
+
+    # 1b. Optional Trilingual Pivot Triples (EN -> real NAH + real NAH -> EN; 0% synth Nahuatl!)
+    n_triples_pairs = 0
+    if args.triples_parquet is not None and args.triples_parquet.exists():
+        tr_df = pl.read_parquet(args.triples_parquet)
+        for row in tr_df.iter_rows(named=True):
+            en_t = str(row.get("en_text") or "").strip()
+            nah_t = str(row.get("nah_text") or "").strip()
+            var = str(row.get("variant") or "unknown").strip().lower()
+            if not en_t or not nah_t:
+                continue
+            if dedup_key(nah_t) in banned or dedup_key(en_t) in banned:
+                continue
+            # Forward: EN -> real human NAH (100% authentic human Nahuatl target!)
+            p_fwd = build_prompt({"src": en_t, "src_lang": "en", "tgt_lang": "nah", "variant": var})
+            examples.append((p_fwd, nah_t))
+            n_triples_pairs += 1
+            if args.include_triple_reverse:
+                # Reverse: real human NAH -> EN (expands NAH->EN coverage!)
+                p_rev = build_prompt(
+                    {"src": nah_t, "src_lang": "nah", "tgt_lang": "en", "variant": var}
+                )
+                examples.append((p_rev, en_t))
+                n_triples_pairs += 1
 
     # 2. Mix in clean gold living parallel anchors from stage2_sft (preserve NAH->ES/EN + chat!)
     sft_df = pl.read_parquet(args.sft_parquet)
@@ -269,8 +303,8 @@ def run_sft_flywheel(args: argparse.Namespace) -> None:
     examples.extend(anchor_pool[:n_anchors])
     rng.shuffle(examples)
     print(
-        f"[bt-sft] Flywheel mix: {n_bt:,} BT (ES/EN->real NAH) + {n_anchors:,} gold anchors "
-        f"= {len(examples):,} total zero-leakage examples!",
+        f"[bt-sft] Flywheel mix: {n_bt:,} BT (ES/EN->real NAH) + {n_triples_pairs:,} pivot-EN "
+        f"+ {n_anchors:,} gold anchors = {len(examples):,} total zero-leakage examples!",
         flush=True,
     )
 
@@ -349,8 +383,36 @@ def run_sft_flywheel(args: argparse.Namespace) -> None:
                     model, mb_ids_g, token_mask=mb_mask_g, need_grad=True
                 )
                 nll = -(lp * mb_mask_g).sum() / mb_mask_g.sum().clamp_min(1.0)
-                (nll / float(grad_accum)).backward()
-                loss_acc += float(nll.detach().item()) / float(grad_accum)
+                total_loss = nll
+                # Optional Astra Source-Conditioning Contrastive Margin Loss:
+                # enforces log p(h|x) - log p(h|x_other) > margin to prevent generic boilerplate.
+                if args.contrastive_weight > 0.0 and len(chunk) >= 2:
+                    shuf_seqs: list[tuple[list[int], int]] = []
+                    for i, (seq, plen) in enumerate(chunk):
+                        other_seq, other_plen = chunk[(i + 1) % len(chunk)]
+                        shuf_full = (other_seq[:other_plen] + seq[plen:])[:512]
+                        shuf_seqs.append((shuf_full, min(other_plen, len(shuf_full) - 1)))
+                    max_ls = max(len(c[0]) for c in shuf_seqs)
+                    s_ids = torch.full((len(shuf_seqs), max_ls), pad_id, dtype=torch.long)
+                    s_mask = torch.zeros((len(shuf_seqs), max_ls - 1), dtype=torch.float32)
+                    for i, (seq_s, plen_s) in enumerate(shuf_seqs):
+                        s_ids[i, : len(seq_s)] = torch.tensor(seq_s, dtype=torch.long)
+                        if len(seq_s) > plen_s:
+                            s_mask[i, plen_s - 1 : len(seq_s) - 1] = 1.0
+                    s_ids_g = s_ids.to("cuda", non_blocking=True)
+                    s_mask_g = s_mask.to("cuda", non_blocking=True)
+                    lp_shuf = compute_4b_chunked_token_logprobs(
+                        model, s_ids_g, token_mask=s_mask_g, need_grad=True
+                    )
+                    pos_seq_lp = (lp * mb_mask_g).sum(dim=1) / mb_mask_g.sum(dim=1).clamp_min(1.0)
+                    neg_seq_lp = (lp_shuf * s_mask_g).sum(dim=1) / s_mask_g.sum(
+                        dim=1
+                    ).clamp_min(1.0)
+                    margin = pos_seq_lp - neg_seq_lp
+                    c_loss = torch.nn.functional.softplus(args.contrastive_margin - margin).mean()
+                    total_loss = nll + args.contrastive_weight * c_loss
+                (total_loss / float(grad_accum)).backward()
+                loss_acc += float(total_loss.detach().item()) / float(grad_accum)
 
             gnorm = float(opt.step(max_grad_norm=1.0))
             if step % 25 == 0 or step == 1 or step == total_steps:
@@ -421,6 +483,10 @@ def main() -> None:
     p_sft = sub.add_parser("sft")
     p_sft.add_argument("--model", type=str, required=True)
     p_sft.add_argument("--bt-parquet", type=Path, required=True)
+    p_sft.add_argument("--triples-parquet", type=Path, default=None)
+    p_sft.add_argument("--include-triple-reverse", action="store_true")
+    p_sft.add_argument("--contrastive-weight", type=float, default=0.0)
+    p_sft.add_argument("--contrastive-margin", type=float, default=1.0)
     p_sft.add_argument("--sft-parquet", type=Path, required=True)
     p_sft.add_argument("--benchmarks", type=Path, required=True)
     p_sft.add_argument("--output-dir", type=Path, required=True)
