@@ -421,6 +421,26 @@ def score_cycle_group_with_ref(
     else:
         mu, sd = -2.0, 1.0
 
+    # Self-MBR@G consensus utility across the G unlabeled candidates (zero ground-truth needed!)
+    import sacrebleu
+
+    uniq_counts: dict[str, int] = {}
+    for c in cleaned:
+        if c:
+            uniq_counts[c] = uniq_counts.get(c, 0) + 1
+    n_valid = sum(uniq_counts.values())
+    mbr_cache: dict[str, float] = {}
+    if n_valid > 1:
+        for cand in uniq_counts:
+            acc = 0.0
+            for other, cnt in uniq_counts.items():
+                if other == cand:
+                    acc += 100.0 * max(0, cnt - 1)
+                else:
+                    sc = float(sacrebleu.sentence_chrf(cand, [other], word_order=2).score)
+                    acc += sc * cnt
+            mbr_cache[cand] = acc / float(100.0 * (n_valid - 1))
+
     out: list[dict[str, float]] = []
     for idx in range(len(raw_completions)):
         pur = purity_scores[idx]
@@ -430,7 +450,9 @@ def score_cycle_group_with_ref(
             continue
         z = max(-4.0, min(4.0, (lls[idx] - mu) / sd))
         cyc = 1.0 / (1.0 + math.exp(-z))  # smooth (0, 1) round-trip semantic preservation score
-        total = cyc * (0.5 + 0.5 * pur) * fmt
+        mbr = mbr_cache.get(cleaned[idx], 0.5)
+        # Hybrid Self-Play Reward: 55% exact frozen-ref round-trip + 45% zero-oracle Self-MBR!
+        total = (0.55 * cyc + 0.45 * mbr) * (0.5 + 0.5 * pur) * fmt
         out.append({"total": total, "chrfpp": cyc, "purity": pur, "format": fmt})
     return out
 
