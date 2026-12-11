@@ -192,6 +192,7 @@ def run_shard(args: argparse.Namespace) -> None:
             max_model_len=640,
             gpu_memory_utilization=args.gpu_mem_util,
             enable_prefix_caching=True,
+            language_model_only=True,
         )
     else:
         from tlahtolli_train.qwen35_4b_gspo import _set_use_cache, load_qwen35_4b

@@ -433,6 +433,11 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--pool-cache", type=Path, default=None)
     parser.add_argument("--cycle-ratio", type=float, default=0.70)
+    parser.add_argument(
+        "--direction-mode",
+        choices=["both", "to_nah", "from_nah"],
+        default="both",
+    )
     parser.add_argument("--jury-size", type=int, default=6)
     parser.add_argument("--total-steps", type=int, default=120)
     parser.add_argument("--prompts-per-step", type=int, default=16)
@@ -482,9 +487,16 @@ def main() -> None:
         max_items=30000,
         seed=args.seed,
     )
+    if args.direction_mode == "to_nah":
+        gold_pool = [x for x in gold_pool if x.tgt_lang == "nah"]
+        sp_pool = [x for x in sp_pool if x.tgt_lang == "nah"]
+    elif args.direction_mode == "from_nah":
+        gold_pool = [x for x in gold_pool if x.src_lang == "nah"]
+        sp_pool = [x for x in sp_pool if x.src_lang == "nah"]
     n_tri = sum(1 for x in sp_pool if x.tri_text)
     print(
-        f"[sp-v2] gold={len(gold_pool):,} | selfplay={len(sp_pool):,} (triples={n_tri:,}) "
+        f"[sp-v2] dir={args.direction_mode} gold={len(gold_pool):,} "
+        f"| selfplay={len(sp_pool):,} (triples={n_tri:,}) "
         f"| jury={args.jury_size} | byt5_w={args.byt5_weight}",
         flush=True,
     )
@@ -758,6 +770,12 @@ def main() -> None:
                 json.dumps(dev_summary, indent=2, ensure_ascii=False), encoding="utf-8"
             )
             cur_all = float(dev_summary["mean_chrfpp_all"])
+            if args.direction_mode == "to_nah":
+                cur_metric = float(dev_summary["mean_chrfpp_to_nah"])
+            elif args.direction_mode == "from_nah":
+                cur_metric = float(dev_summary["mean_chrfpp_from_nah"])
+            else:
+                cur_metric = cur_all
             am = dev_summary["benchmarks"].get("americasnlp2021_dev_es_to_nah", {}).get("chrf_wo0")
             print(
                 f"[sp-v2] FULL DEV step {step}: ALL={cur_all} | "
@@ -766,12 +784,15 @@ def main() -> None:
                 f"NAH->={dev_summary['mean_chrfpp_from_nah']} | AMNLP={am}",
                 flush=True,
             )
-            if cur_all > best_dev_all:
-                best_dev_all = cur_all
+            if cur_metric > best_dev_all:
+                best_dev_all = cur_metric
                 _save_adapter_state(model, args.output_dir / "best_dev_adapter", rec)
                 best_merged = args.output_dir / "best_dev_merged"
                 _export_merged_copy(model, tokenizer, args.model, best_merged)
-                print(f"[sp-v2] NEW BEST DEV ({cur_all}) -> {best_merged}", flush=True)
+                print(
+                    f"[sp-v2] NEW BEST ({args.direction_mode}={cur_metric}) -> {best_merged}",
+                    flush=True,
+                )
 
     print(
         f"[sp-v2] ALL DONE in {(time.time() - t0) / 60.0:.2f} min | best_dev={best_dev_all}",
