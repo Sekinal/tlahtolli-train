@@ -229,10 +229,13 @@ def evaluate_ceiling_4b(
             dec = tokenizer.batch_decode(out[:, in_len:], skip_special_tokens=True)
             greedy_preds.extend(clean_generation(d) for d in dec)
 
-        # 2. K-sample generation for MBR@K + Oracle@K + Diversity
+        # 2. K-sample generation for MBR@K + Oracle@K + MeanSample + Diversity
         mbr_preds: list[str] = []
         oracle_preds: list[str] = []
+        sample_scores: list[float] = []
         uniq_ratios: list[float] = []
+        import sacrebleu
+
         for i in range(0, len(prompts), sample_prompts_per_batch):
             sub_p = prompts[i : i + sample_prompts_per_batch]
             sub_r = refs[i : i + sample_prompts_per_batch]
@@ -264,6 +267,12 @@ def evaluate_ceiling_4b(
                 grp = [
                     clean_generation(dec[j * k_samples + g_i]) for g_i in range(k_samples)
                 ]
+                sample_scores.extend(
+                    float(sacrebleu.sentence_chrf(g_cand, [ref], word_order=2).score)
+                    if g_cand
+                    else 0.0
+                    for g_cand in grp
+                )
                 # Include greedy as an extra anchor in MBR & Oracle pools!
                 pool = [greedy_preds[i + j], *grp]
                 uniq_ratios.append(len(set(grp)) / float(k_samples))
@@ -274,16 +283,19 @@ def evaluate_ceiling_4b(
         m_sc = _score_preds(mbr_preds, refs, is_to_nah=is_to_nah)
         o_sc = _score_preds(oracle_preds, refs, is_to_nah=is_to_nah)
         div = round(sum(uniq_ratios) / max(1, len(uniq_ratios)), 3)
+        mean_s = round(sum(sample_scores) / max(1, len(sample_scores)), 2)
 
         results[key] = {
             "n": len(rows),
             "greedy": g_sc,
+            "mean_sample_sent_chrfpp": mean_s,
             f"mbr@{k_samples}": m_sc,
             f"oracle@{k_samples}": o_sc,
             "unique_ratio": div,
         }
         print(
             f"  {key:36s} | greedy={g_sc['chrfpp']:5.2f} "
+            f"| meanS={mean_s:5.2f} "
             f"| MBR@{k_samples}={m_sc['chrfpp']:5.2f} "
             f"| Oracle@{k_samples}={o_sc['chrfpp']:5.2f} (INALI={o_sc['chrfpp_inali']:5.2f}) "
             f"| uniq={div:.2f}",
@@ -309,6 +321,11 @@ def evaluate_ceiling_4b(
         "elapsed_sec": round(time.time() - t0, 1),
         "mean_unique_ratio": round(
             sum(float(results[k]["unique_ratio"]) for k in all_keys) / max(1, len(all_keys)), 3
+        ),
+        "mean_sample_sent_chrfpp": round(
+            sum(float(results[k]["mean_sample_sent_chrfpp"]) for k in all_keys)
+            / max(1, len(all_keys)),
+            2,
         ),
         "greedy": {
             "all": _agg("greedy", "chrfpp", all_keys),
