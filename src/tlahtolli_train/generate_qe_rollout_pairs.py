@@ -87,9 +87,10 @@ def load_trilingual_sources(
     items: list[dict[str, str]] = []
     seen_nah: set[str] = set()
 
-    # 1. Authentic ES <-> NAH pairs
+    # 1. Authentic ES <-> NAH pairs (subsample BEFORE populating seen_nah so EN isn't starved!)
     df = pl.read_parquet(pivot_parquet)
     es_rows: list[tuple[str, str, str]] = []
+    seen_es_pool: set[str] = set()
     for row in df.iter_rows(named=True):
         es = str(row["es_text"] or "").strip()
         nah = str(row["nah_text"] or "").strip()
@@ -97,17 +98,20 @@ def load_trilingual_sources(
         if len(es) < 20 or len(nah) < 20 or len(es) > 220 or len(nah) > 220:
             continue
         ke, kn = dedup_key(es), dedup_key(nah)
-        if ke in banned or kn in banned or kn in seen_nah:
+        if ke in banned or kn in banned or kn in seen_es_pool:
             continue
-        seen_nah.add(kn)
+        seen_es_pool.add(kn)
         es_rows.append((es, nah, var))
     rng.shuffle(es_rows)
-    half_es = n_es // 2
-    for es, nah, var in es_rows[:half_es]:
+    es_picked = es_rows[: min(len(es_rows), n_es)]
+    for _, nah, _ in es_picked:
+        seen_nah.add(dedup_key(nah))
+    half_es = len(es_picked) // 2
+    for es, nah, var in es_picked[:half_es]:
         items.append(
             {"src": es, "ref": nah, "src_lang": "es", "tgt_lang": "nah", "variant": var}
         )
-    for es, nah, var in es_rows[half_es : min(len(es_rows), n_es)]:
+    for es, nah, var in es_picked[half_es:]:
         items.append(
             {"src": nah, "ref": es, "src_lang": "nah", "tgt_lang": "es", "variant": var}
         )
@@ -116,6 +120,7 @@ def load_trilingual_sources(
     if triples_parquet is not None and triples_parquet.exists() and n_en > 0:
         tdf = pl.read_parquet(triples_parquet)
         en_rows: list[tuple[str, str, str]] = []
+        seen_en_pool: set[str] = set()
         for row in tdf.iter_rows(named=True):
             en = str(row.get("en_text") or "").strip()
             nah = str(row.get("nah_text") or "").strip()
@@ -123,17 +128,18 @@ def load_trilingual_sources(
             if len(en) < 20 or len(nah) < 20 or len(en) > 220 or len(nah) > 220:
                 continue
             ke, kn = dedup_key(en), dedup_key(nah)
-            if ke in banned or kn in banned or kn in seen_nah:
+            if ke in banned or kn in banned or kn in seen_nah or kn in seen_en_pool:
                 continue
-            seen_nah.add(kn)
+            seen_en_pool.add(kn)
             en_rows.append((en, nah, var))
         rng.shuffle(en_rows)
-        half_en = n_en // 2
-        for en, nah, var in en_rows[:half_en]:
+        en_picked = en_rows[: min(len(en_rows), n_en)]
+        half_en = len(en_picked) // 2
+        for en, nah, var in en_picked[:half_en]:
             items.append(
                 {"src": en, "ref": nah, "src_lang": "en", "tgt_lang": "nah", "variant": var}
             )
-        for en, nah, var in en_rows[half_en : min(len(en_rows), n_en)]:
+        for en, nah, var in en_picked[half_en:]:
             items.append(
                 {"src": nah, "ref": en, "src_lang": "nah", "tgt_lang": "en", "variant": var}
             )
@@ -155,6 +161,7 @@ def main() -> None:
     p.add_argument("--benchmarks", type=Path, required=True)
     p.add_argument("--contrasts-key", type=Path, default=None)
     p.add_argument("--output-jsonl", type=Path, required=True)
+    p.add_argument("--raw-rollouts-jsonl", type=Path, default=None)
     p.add_argument("--n-es", type=int, default=4000)
     p.add_argument("--n-en", type=int, default=1200)
     p.add_argument("--n-sampled-per-model", type=int, default=1)
@@ -226,46 +233,77 @@ def main() -> None:
             flush=True,
         )
 
-    # Score against authentic references and extract preference pairs
+    # Score against authentic references, save raw LOGO-ready pool, & sample stratified pairs!
     rng = random.Random(args.seed + 7)
     pairs_out: list[dict[str, Any]] = []
+    raw_records: list[dict[str, Any]] = []
     n_real_vs_real = 0
     n_gold_vs_real = 0
+    n_pivot_vs_real = 0
 
     for i, it in enumerate(items):
         is_to_nah = it["tgt_lang"] == "nah"
+        is_pivot_tgt = it["tgt_lang"] == "en"
         ref = it["ref"]
-        # Deduplicate hypotheses per item while keeping best tag
-        dedup: dict[str, tuple[str, float]] = {}
+        # Preserve EVERY generator tag that produced each unique hypothesis (strict LOGO!)
+        dedup_tags: dict[str, list[str]] = {}
+        dedup_score: dict[str, float] = {}
         for tag, h in hyps[i]:
             h_clean = h.strip()
-            if not h_clean or h_clean in dedup:
+            if not h_clean:
                 continue
-            sc = _score_hyp(h_clean, ref, is_to_nah=is_to_nah)
-            dedup[h_clean] = (tag, sc)
+            if h_clean not in dedup_tags:
+                dedup_tags[h_clean] = [tag]
+                dedup_score[h_clean] = _score_hyp(h_clean, ref, is_to_nah=is_to_nah)
+            else:
+                dedup_tags[h_clean].append(tag)
 
         ranked = sorted(
-            [(h, tag, sc) for h, (tag, sc) in dedup.items()],
+            [(h, dedup_tags[h], dedup_score[h]) for h in dedup_tags],
             key=lambda x: x[2],
             reverse=True,
         )
         if not ranked:
             continue
 
-        # 1. Up to 4 real_vs_real pairs per item spanning high/mid/low gaps
-        cand_pairs: list[tuple[tuple[str, str, float], tuple[str, str, float], float]] = []
+        raw_records.append(
+            {
+                "group_id": dedup_key(ref if is_to_nah else it["src"]),
+                "src": it["src"],
+                "ref": ref,
+                "src_lang": it["src_lang"],
+                "tgt_lang": it["tgt_lang"],
+                "variant": it["variant"],
+                "rollouts": [
+                    {"hyp": h, "tags": tgs, "score": round(sc, 2)} for h, tgs, sc in ranked
+                ],
+            }
+        )
+
+        # 1. Stratified real_vs_real sampling (40% hard 6-12, 40% mid 12-25, 20% easy >=25)
+        hard_p: list[tuple[tuple[str, list[str], float], tuple[str, list[str], float], float]] = []
+        mid_p: list[tuple[tuple[str, list[str], float], tuple[str, list[str], float], float]] = []
+        easy_p: list[tuple[tuple[str, list[str], float], tuple[str, list[str], float], float]] = []
         for a_idx in range(len(ranked)):
             for b_idx in range(a_idx + 1, len(ranked)):
                 gap = ranked[a_idx][2] - ranked[b_idx][2]
-                if gap >= args.min_gap:
-                    cand_pairs.append((ranked[a_idx], ranked[b_idx], gap))
-        rng.shuffle(cand_pairs)
-        # Prioritize at least 1 largest gap + up to 3 diverse gaps
-        cand_pairs.sort(key=lambda x: x[2], reverse=True)
-        picked = cand_pairs[:1] + cand_pairs[1:4]
-        for (hp, tp, sp_val), (hn, tn, sn_val), gap in picked:
+                if gap < args.min_gap:
+                    continue
+                tup = (ranked[a_idx], ranked[b_idx], gap)
+                if gap < 12.0:
+                    hard_p.append(tup)
+                elif gap < 25.0:
+                    mid_p.append(tup)
+                else:
+                    easy_p.append(tup)
+        rng.shuffle(hard_p)
+        rng.shuffle(mid_p)
+        rng.shuffle(easy_p)
+        picked = hard_p[:2] + mid_p[:2] + easy_p[:1]
+        for (hp, tps, sp_val), (hn, tns, sn_val), gap in picked[:5]:
             pairs_out.append(
                 {
+                    "group_id": dedup_key(ref if is_to_nah else it["src"]),
                     "src": it["src"],
                     "pos": hp,
                     "neg": hn,
@@ -275,21 +313,22 @@ def main() -> None:
                     "score_pos": round(sp_val, 2),
                     "score_neg": round(sn_val, 2),
                     "margin": round(gap, 2),
-                    "gen_pos": tp,
-                    "gen_neg": tn,
+                    "gen_pos": tps,
+                    "gen_neg": tns,
                     "pair_type": "real_vs_real",
                 }
             )
             n_real_vs_real += 1
 
-        # 2. Up to 2 gold_vs_real pairs (authentic human gold beats flawed model outputs)
+        # 2. Up to 2 gold_vs_real (or pivot_vs_real for synthetic EN target!)
         flawed = [x for x in ranked if x[2] <= 72.0]
         if flawed:
-            # Pick best flawed (hard negative!) and worst flawed
             picks = [flawed[0]] if len(flawed) == 1 else [flawed[0], flawed[-1]]
-            for hn, tn, sn_val in picks:
+            ptype = "pivot_vs_real" if is_pivot_tgt else "gold_vs_real"
+            for hn, tns, sn_val in picks:
                 pairs_out.append(
                     {
+                        "group_id": dedup_key(ref if is_to_nah else it["src"]),
                         "src": it["src"],
                         "pos": ref,
                         "neg": hn,
@@ -299,21 +338,31 @@ def main() -> None:
                         "score_pos": 100.0,
                         "score_neg": round(sn_val, 2),
                         "margin": round(100.0 - sn_val, 2),
-                        "gen_pos": "human_gold",
-                        "gen_neg": tn,
-                        "pair_type": "gold_vs_real",
+                        "gen_pos": ["pivot_ref" if is_pivot_tgt else "human_gold"],
+                        "gen_neg": tns,
+                        "pair_type": ptype,
                     }
                 )
-                n_gold_vs_real += 1
+                if is_pivot_tgt:
+                    n_pivot_vs_real += 1
+                else:
+                    n_gold_vs_real += 1
 
     rng.shuffle(pairs_out)
     args.output_jsonl.parent.mkdir(parents=True, exist_ok=True)
     with args.output_jsonl.open("w", encoding="utf-8") as f:
         for row in pairs_out:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    raw_path = args.raw_rollouts_jsonl or args.output_jsonl.with_name(
+        args.output_jsonl.stem + "_raw.jsonl"
+    )
+    with raw_path.open("w", encoding="utf-8") as f:
+        for row in raw_records:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
     print(
         f"[qe-rollouts] DONE in {(time.time() - t0) / 60:.1f}m | "
-        f"total={len(pairs_out):,} (rvr={n_real_vs_real:,}, gvr={n_gold_vs_real:,}) "
+        f"raw={len(raw_records):,} pairs={len(pairs_out):,} "
+        f"(rvr={n_real_vs_real:,}, gvr={n_gold_vs_real:,}, pvr={n_pivot_vs_real:,}) "
         f"-> {args.output_jsonl}",
         flush=True,
     )
