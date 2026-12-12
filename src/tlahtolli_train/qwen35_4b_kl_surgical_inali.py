@@ -166,8 +166,11 @@ def build_items(
     nhe_upsample: int,
     nlv_cap: int,
     anchor_cap: int,
-    nlv_ce_weight: float,
-    seed: int,
+    nhe_ce_weight: float = 0.5,
+    nhe_kl_weight: float = 0.5,
+    nlv_ce_weight: float = 0.35,
+    anchor_kl_weight: float = 1.0,
+    seed: int = 42,
 ) -> list[KLItem]:
     """Partition verified human mix_v5 rows into pure INALI nhe, INALI nlv, and KL anchors."""
     rng = random.Random(seed)
@@ -202,8 +205,8 @@ def build_items(
                 student_prompt=_render_4b_prompt_ids(tok, user_msg),
                 teacher_prompt=_render_4b_prompt_ids(tok, t_prompt),
                 target=v5.answer_ids(tok, tgt_text),
-                ce_weight=0.5,
-                kl_weight=0.5,
+                ce_weight=nhe_ce_weight,
+                kl_weight=nhe_kl_weight,
             )
             nhe_inali_items.append(item)
         elif variant == "nlv" and is_forward and v5.inali(tgt_text):
@@ -226,7 +229,7 @@ def build_items(
                     teacher_prompt=p_ids,
                     target=v5.answer_ids(tok, tgt_text),
                     ce_weight=0.0,
-                    kl_weight=1.0,
+                    kl_weight=anchor_kl_weight,
                 )
             )
 
@@ -272,7 +275,10 @@ def main() -> None:
     parser.add_argument("--nhe-upsample", type=int, default=6)
     parser.add_argument("--nlv-cap", type=int, default=800)
     parser.add_argument("--anchor-cap", type=int, default=2000)
+    parser.add_argument("--nhe-ce-weight", type=float, default=0.5)
+    parser.add_argument("--nhe-kl-weight", type=float, default=0.5)
     parser.add_argument("--nlv-ce-weight", type=float, default=0.35)
+    parser.add_argument("--anchor-kl-weight", type=float, default=1.0)
     parser.add_argument("--temperature", type=float, default=1.0)
     v5.training(parser, fork=False)
     args = parser.parse_args()
@@ -294,7 +300,10 @@ def main() -> None:
         nhe_upsample=args.nhe_upsample,
         nlv_cap=args.nlv_cap,
         anchor_cap=args.anchor_cap,
+        nhe_ce_weight=args.nhe_ce_weight,
+        nhe_kl_weight=args.nhe_kl_weight,
         nlv_ce_weight=args.nlv_ce_weight,
+        anchor_kl_weight=args.anchor_kl_weight,
         seed=args.seed,
     )
     v5.fit(
