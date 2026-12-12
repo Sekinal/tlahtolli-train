@@ -294,3 +294,34 @@ def test_disentangle_nhe_ortho_keeps_default_pure_inali() -> None:
     assert "ortografía: " in ack_rows[0]["messages"][0]["content"]
     assert ack_rows[0]["messages"][1]["content"] == ack_nhe.tgt
     assert ack_rows[0]["target_is_synthetic"] is False
+
+
+def test_kl_sdoa_zero_anchor_at_init_and_exact_distill_gradients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tlahtolli_train import qwen35_4b_kl_surgical_inali as kls
+
+    model = tiny(monkeypatch)
+    # 1. Anchor item (same prompt, ce_weight=0, kl_weight=1) has ZERO KL at LoRA init!
+    anchor = kls.KLItem([3, 4, 10], [3, 4, 10], [5, 7, 2], ce_weight=0.0, kl_weight=1.0)
+    loss_anchor = kls.kl_sdoa_loss(model, [anchor])
+    torch.testing.assert_close(loss_anchor, torch.tensor(0.0), atol=1e-5, rtol=1e-4)
+
+    # 2. Context-distill item (student_prompt != teacher_prompt) produces exact 0.5 CE + 0.5 KL!
+    distill = kls.KLItem([3, 4, 10], [3, 8, 9, 10], [5, 7, 2], ce_weight=0.5, kl_weight=0.5)
+    actual = kls.kl_sdoa_loss(model, [distill])
+    with torch.no_grad(), kls.adapters_disabled(model):
+        t_logits = model(input_ids=torch.tensor([distill.teacher_prompt + distill.target])).logits
+        t_logits = t_logits[0, len(distill.teacher_prompt) - 1 : -1].float()
+        t_logp = torch.nn.functional.log_softmax(t_logits, dim=-1)
+    s_logits = model(input_ids=torch.tensor([distill.student_prompt + distill.target])).logits
+    s_logits = s_logits[0, len(distill.student_prompt) - 1 : -1].float()
+    s_logp = torch.nn.functional.log_softmax(s_logits, dim=-1)
+    ce_ref = torch.nn.functional.cross_entropy(s_logits, torch.tensor(distill.target))
+    kl_ref = (t_logp.exp() * (t_logp - s_logp)).sum(dim=-1).mean()
+    expected = 0.5 * ce_ref + 0.5 * kl_ref
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+    actual.backward()
+    params = [p for p in model.parameters() if p.requires_grad]
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in params)
+    assert all(p.grad is None for p in model.parameters() if not p.requires_grad)
