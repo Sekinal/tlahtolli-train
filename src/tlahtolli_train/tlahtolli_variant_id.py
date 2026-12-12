@@ -1,8 +1,9 @@
 """Tlahtolli-VariantID: Orthography-Invariant Nahuatl Variety & Orthography Classifier.
 
 5th Pillar of the Tlahtolli Ecosystem (Translator + QE + Judge + Aligner/Embed + VariantID!):
-  - Initialized from `Thermostatic/tlahtolli-embed-e5-large-preview` (560M XLM-R Large already
-    adapted to living Nahuatl across 20+ varieties!).
+  - Supports BOTH 560M bidirectional encoders (`tlahtolli-embed-e5-large-preview`, mean-pooled)
+    AND our **`Qwen3.5-4B` rsLoRA backbone** (`--qwen4b-rslora`, causal last-token pooling,
+    initialized from `RL11-4B` or `Tlahtolli-Embed-4B`!).
   - Multi-task heads over masked mean-pooled representations:
       1. `variant_head`: Predicts exact ISO-639-3 Nahuan variety (`nhe`, `azz`, `nlv`, `ncx`,
          `nci`, `nhw`, `nch`, `ncj`, `nhi`, `ngu`, `nhn`, `ncl`, `ppl`, `nhg`, `nhk`, `nsu`,
@@ -141,11 +142,14 @@ def _encode_pool(
     texts: list[str],
     *,
     prefix: str,
+    pool: str = "mean",
     max_length: int,
     device: str,
 ) -> Any:
     import torch
 
+    if pool == "last":
+        tokenizer.padding_side = "left"
     inp = [f"{prefix}{t}" for t in texts] if prefix else texts
     enc = tokenizer(
         inp,
@@ -155,11 +159,15 @@ def _encode_pool(
         max_length=max_length,
     ).to(device)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        kw = {"use_cache": False} if pool == "last" else {}
         out = encoder(
             input_ids=enc["input_ids"],
             attention_mask=enc["attention_mask"],
             return_dict=True,
+            **kw,
         )
+    if pool == "last":
+        return out.last_hidden_state[:, -1, :].float()
     mask = enc["attention_mask"].unsqueeze(-1).float()
     return (out.last_hidden_state.float() * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1e-6)
 
@@ -194,6 +202,7 @@ def _eval_split(
     *,
     n_classes: int,
     prefix: str,
+    pool: str = "mean",
     max_length: int,
     batch_size: int = 128,
     device: str = "cuda:0",
@@ -212,6 +221,7 @@ def _eval_split(
                 tokenizer,
                 texts[i : i + batch_size],
                 prefix=prefix,
+                pool=pool,
                 max_length=max_length,
                 device=device,
             )
@@ -278,18 +288,55 @@ def run_train(args: argparse.Namespace) -> None:
                     bouquet_texts.append(nah)
                     bouquet_labels.append(v2i[var])
 
-    tok = AutoTokenizer.from_pretrained(args.init_model)
-    enc = AutoModel.from_pretrained(args.init_model, dtype=torch.bfloat16).to("cuda:0")
-    hdim = int(enc.config.hidden_size)
-    heads = _build_heads(hdim, len(variants)).to("cuda:0")
+    full_model: Any = None
+    opt_frontier: Any = None
+    opt_heads: Any = None
+    opt: Any = None
+    pool = "last" if args.qwen4b_rslora else str(args.pool)
+    eval_bs = 48 if args.qwen4b_rslora else 128
 
-    opt = torch.optim.AdamW(
-        [
-            {"params": enc.parameters(), "lr": args.lr},
-            {"params": heads.parameters(), "lr": args.head_lr},
-        ],
-        weight_decay=0.01,
-    )
+    if args.qwen4b_rslora:
+        from tlahtolli_train.b300_engine import build_frontier_optimizers
+        from tlahtolli_train.qwen35_4b_gspo import (
+            _export_merged_copy,
+            _save_adapter_state,
+            apply_4b_rslora,
+            load_qwen35_4b,
+        )
+
+        full_model, tok = load_qwen35_4b(
+            args.init_model, device="cuda:0", grad_ckpt=not args.no_grad_ckpt
+        )
+        stats = apply_4b_rslora(full_model, r=args.lora_r, alpha=float(args.lora_r * 2))
+        print(f"[variant-id] Qwen3.5-4B rsLoRA={stats}", flush=True)
+        enc = getattr(full_model, "model", full_model)
+        if hasattr(enc, "language_model"):
+            enc = enc.language_model
+        hdim = int(enc.config.hidden_size)
+        heads = _build_heads(hdim, len(variants)).to("cuda:0")
+        opt_frontier, _ = build_frontier_optimizers(
+            full_model,
+            optimizer="adamw",
+            lr=args.lr,
+            embed_lr=args.lr,
+            weight_decay=0.01,
+            fp32_master_weights=True,
+        )
+        opt_heads = torch.optim.AdamW(heads.parameters(), lr=args.head_lr, weight_decay=0.01)
+    else:
+        _export_merged_copy = None
+        _save_adapter_state = None
+        tok = AutoTokenizer.from_pretrained(args.init_model)
+        enc = AutoModel.from_pretrained(args.init_model, dtype=torch.bfloat16).to("cuda:0")
+        hdim = int(enc.config.hidden_size)
+        heads = _build_heads(hdim, len(variants)).to("cuda:0")
+        opt = torch.optim.AdamW(
+            [
+                {"params": enc.parameters(), "lr": args.lr},
+                {"params": heads.parameters(), "lr": args.head_lr},
+            ],
+            weight_decay=0.01,
+        )
     total_steps = args.epochs * max(1, len(tr_rows) // args.batch_size)
     warmup = max(1, int(0.08 * total_steps))
     rng = random.Random(args.seed)
@@ -316,8 +363,12 @@ def run_train(args: argparse.Namespace) -> None:
             else:
                 prog = (gstep - warmup) / float(max(1, total_steps - warmup))
                 mult = 0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * prog))
-            opt.param_groups[0]["lr"] = args.lr * mult
-            opt.param_groups[1]["lr"] = args.head_lr * mult
+            if opt_frontier is not None:
+                opt_frontier.set_lr_multiplier(mult)
+                opt_heads.param_groups[0]["lr"] = args.head_lr * mult
+            else:
+                opt.param_groups[0]["lr"] = args.lr * mult
+                opt.param_groups[1]["lr"] = args.head_lr * mult
 
             batch = tr_rows[bi * args.batch_size : (bi + 1) * args.batch_size]
             txts: list[str] = []
@@ -333,12 +384,17 @@ def run_train(args: argparse.Namespace) -> None:
                     o_lbls.append(o2i.get(str(r.get("ortho") or ""), -100))
                 v_lbls.append(v2i[str(r["variant"])])
 
-            opt.zero_grad()
+            if opt_frontier is not None:
+                opt_frontier.zero_grad()
+                opt_heads.zero_grad()
+            else:
+                opt.zero_grad()
             pooled = _encode_pool(
                 enc,
                 tok,
                 txts,
                 prefix=args.prefix,
+                pool=pool,
                 max_length=args.max_length,
                 device="cuda:0",
             )
@@ -353,8 +409,15 @@ def run_train(args: argparse.Namespace) -> None:
             )
             loss = l_var + 0.20 * l_ort
             loss.backward()
-            torch.nn.utils.clip_grad_norm_([*enc.parameters(), *heads.parameters()], max_norm=1.0)
-            opt.step()
+            if opt_frontier is not None:
+                torch.nn.utils.clip_grad_norm_(heads.parameters(), max_norm=1.0)
+                opt_frontier.step(max_grad_norm=1.0)
+                opt_heads.step()
+            else:
+                torch.nn.utils.clip_grad_norm_(
+                    [*enc.parameters(), *heads.parameters()], max_norm=1.0
+                )
+                opt.step()
             lv = float(loss.detach().item())
             loss_ema = lv if bi == 0 else 0.95 * loss_ema + 0.05 * lv
             if gstep % 100 == 0 or bi == n_b - 1:
@@ -374,7 +437,9 @@ def run_train(args: argparse.Namespace) -> None:
             dv_lbls,
             n_classes=len(variants),
             prefix=args.prefix,
+            pool=pool,
             max_length=args.max_length,
+            batch_size=eval_bs,
         )
         dv_inali = _eval_split(
             enc,
@@ -384,7 +449,9 @@ def run_train(args: argparse.Namespace) -> None:
             dv_lbls,
             n_classes=len(variants),
             prefix=args.prefix,
+            pool=pool,
             max_length=args.max_length,
+            batch_size=eval_bs,
         )
         bq_res = (
             _eval_split(
@@ -395,7 +462,9 @@ def run_train(args: argparse.Namespace) -> None:
                 bouquet_labels,
                 n_classes=len(variants),
                 prefix=args.prefix,
+                pool=pool,
                 max_length=args.max_length,
+                batch_size=eval_bs,
                 restrict_ids=bouquet_ids,
             )
             if bouquet_texts
@@ -421,12 +490,27 @@ def run_train(args: argparse.Namespace) -> None:
             best_score = score
             bdir = args.output_dir / "best_variant_id"
             bdir.mkdir(parents=True, exist_ok=True)
-            enc.save_pretrained(bdir, safe_serialization=True)
-            tok.save_pretrained(bdir)
+            if (
+                args.qwen4b_rslora
+                and _save_adapter_state is not None
+                and _export_merged_copy is not None
+            ):
+                _save_adapter_state(
+                    full_model,
+                    args.output_dir / "best_adapter",
+                    {"epoch": epoch, "score": best_score},
+                )
+                _export_merged_copy(full_model, tok, args.init_model, bdir)
+            else:
+                enc.save_pretrained(bdir, safe_serialization=True)
+                tok.save_pretrained(bdir)
             torch.save(heads.state_dict(), bdir / "classifier_heads.pt")
             (bdir / "label_map.json").write_text(
                 json.dumps(
                     {
+                        "init_model": args.init_model,
+                        "qwen4b_rslora": bool(args.qwen4b_rslora),
+                        "pool": pool,
                         "variants": variants,
                         "orthos": list(ORTHO_LABELS),
                         "prefix": args.prefix,
@@ -457,10 +541,21 @@ def run_tag(args: argparse.Namespace) -> None:
     variants: list[str] = meta["variants"]
     orthos: list[str] = meta["orthos"]
     prefix = str(meta.get("prefix") or "")
+    pool = str(meta.get("pool") or "mean")
+    is_qwen4b = bool(meta.get("qwen4b_rslora"))
     max_len = int(meta.get("max_length") or 128)
+    tag_bs = 48 if is_qwen4b else 128
 
-    tok = AutoTokenizer.from_pretrained(args.model_dir)
-    enc = AutoModel.from_pretrained(args.model_dir, dtype=torch.bfloat16).to("cuda:0")
+    if is_qwen4b:
+        from tlahtolli_train.qwen35_4b_gspo import load_qwen35_4b
+
+        full_model, tok = load_qwen35_4b(str(args.model_dir), device="cuda:0", grad_ckpt=False)
+        enc = getattr(full_model, "model", full_model)
+        if hasattr(enc, "language_model"):
+            enc = enc.language_model
+    else:
+        tok = AutoTokenizer.from_pretrained(args.model_dir)
+        enc = AutoModel.from_pretrained(args.model_dir, dtype=torch.bfloat16).to("cuda:0")
     heads = _build_heads(int(enc.config.hidden_size), len(variants), len(orthos)).to("cuda:0")
     heads.load_state_dict(torch.load(args.model_dir / "classifier_heads.pt", map_location="cuda:0"))
     enc.eval()
@@ -482,12 +577,13 @@ def run_tag(args: argparse.Namespace) -> None:
     pred_o: list[str] = []
 
     with torch.inference_mode():
-        for i in range(0, len(texts), 128):
+        for i in range(0, len(texts), tag_bs):
             pooled = _encode_pool(
                 enc,
                 tok,
-                texts[i : i + 128],
+                texts[i : i + tag_bs],
                 prefix=prefix,
+                pool=pool,
                 max_length=max_len,
                 device="cuda:0",
             )
@@ -532,8 +628,14 @@ def main() -> None:
     sp.add_argument("--seed", type=int, default=6101)
 
     st = sub.add_parser("train")
-    st.add_argument("--init-model", default="Thermostatic/tlahtolli-embed-e5-large-preview")
-    st.add_argument("--prefix", default="query: ")
+    st.add_argument(
+        "--init-model", default="Thermostatic/neuraltranslate-nahuatl-qwen3.5-4b-rl11-preview"
+    )
+    st.add_argument("--qwen4b-rslora", action="store_true")
+    st.add_argument("--lora-r", type=int, default=32)
+    st.add_argument("--no-grad-ckpt", action="store_true")
+    st.add_argument("--pool", choices=["mean", "last"], default="mean")
+    st.add_argument("--prefix", default="")
     st.add_argument("--train-parquet", type=Path, required=True)
     st.add_argument("--dev-parquet", type=Path, required=True)
     st.add_argument("--benchmarks", type=Path, default=None)
