@@ -581,7 +581,7 @@ def train(args: argparse.Namespace) -> None:
     output: Path = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
     history: list[dict[str, Any]] = []
-    report = {
+    report: dict[str, Any] = {
         "config": vars(args),
         "train_pairs": len(train_rows),
         "eval_sizes": {k: len(v) for k, v in dev.items()},
@@ -623,13 +623,22 @@ def train(args: argparse.Namespace) -> None:
         if step % args.eval_every == 0 or step == args.steps:
             results = evaluate(actor, dev, args)
             record["evaluation"] = results
-            # Keep public dev purely diagnostic, including at step zero.
-            score = results["sentinel"]["greedy_chrfpp"]
+            bq_scores = [v["greedy_chrfpp"] for k, v in results.items() if k.startswith("bouquet_")]
+            bq_mean = sum(bq_scores) / len(bq_scores) if bq_scores else 0.0
+            sen_score = results["sentinel"]["greedy_chrfpp"]
+            record["bouquet_dev_mean"] = bq_mean
+            if args.select_metric == "bouquet_dev" and bq_scores:
+                score = bq_mean
+            elif args.select_metric == "composite" and bq_scores:
+                score = 0.5 * bq_mean + 0.5 * sen_score
+            else:
+                score = sen_score
             if score > best:
                 actor.model.save_pretrained(output / "best_merged", safe_serialization=True)
                 actor.tok.save_pretrained(output / "best_merged")
                 best = score
                 report["best_step"] = step
+                report["best_bouquet_dev_mean"] = bq_mean
         record["elapsed_seconds"] = time.monotonic() - start
         record["peak_cuda_bytes"] = {d: torch.cuda.max_memory_allocated(d) for d in gpu_devices}
         history.append(record)
@@ -637,7 +646,8 @@ def train(args: argparse.Namespace) -> None:
         tmp.write_text(json.dumps(report, indent=2, default=str, allow_nan=False))
         tmp.replace(output / "telemetry.json")
         print(
-            f"[eggroll] step={step} best sentinel chrF++={best:.3f} "
+            f"[eggroll] step={step} best({args.select_metric})={best:.3f} "
+            f"bq_dev={record.get('bouquet_dev_mean', float('nan')):.3f} "
             f"elapsed={record['elapsed_seconds']:.1f}s",
             flush=True,
         )
@@ -687,6 +697,12 @@ def parser() -> argparse.ArgumentParser:
         "--dev-samples", type=int, default=8, help="Per BOUQuET dev direction and dialect"
     )
     p.add_argument("--eval-temperature", type=float, default=0.8)
+    p.add_argument(
+        "--select-metric",
+        choices=["sentinel", "bouquet_dev", "composite"],
+        default="sentinel",
+        help="Checkpoint selection metric (all strictly zero-leakage; never test)",
+    )
     p.add_argument(
         "--pass-threshold",
         type=float,
