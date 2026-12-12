@@ -260,17 +260,38 @@ def main() -> None:
     p.add_argument("--qe-xlm-dir", type=Path, required=True)
     p.add_argument("--judge-adapter", type=Path, required=True)
     p.add_argument("--judge-head", type=Path, required=True)
+    p.add_argument("--work-dir", type=Path, required=True)
+    p.add_argument("--stage", choices=["expand", "score-judge", "all"], default="all")
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
 
     t0 = time.time()
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    calib_exp_p = args.work_dir / "calib_exp.jsonl"
+    dev_exp_p = args.work_dir / "dev_exp.jsonl"
+
+    if args.stage in ("expand", "all"):
+        calib_base = _load_jsonl(args.calib_jsonl)
+        dev_base = _load_jsonl(args.dev_jsonl)
+        calib_exp = _expand_with_synth(calib_base, args.synth_model, k_synth=4, seed=4401)
+        dev_exp = _expand_with_synth(dev_base, args.synth_model, k_synth=4, seed=4402)
+        calib_exp_p.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in calib_exp) + "\n",
+            encoding="utf-8",
+        )
+        dev_exp_p.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in dev_exp) + "\n",
+            encoding="utf-8",
+        )
+        print(f"[w4-showcase] Stage expand done in {(time.time() - t0) / 60:.1f}m", flush=True)
+        if args.stage == "expand":
+            return
+
     sel_cfg = json.loads(args.selector_json.read_text(encoding="utf-8"))
     calib_base = _load_jsonl(args.calib_jsonl)
     dev_base = _load_jsonl(args.dev_jsonl)
-
-    # 1. Expand calib & dev pools with Synth-4B (K -> K+4)
-    calib_exp = _expand_with_synth(calib_base, args.synth_model, k_synth=4, seed=4401)
-    dev_exp = _expand_with_synth(dev_base, args.synth_model, k_synth=4, seed=4402)
+    calib_exp = _load_jsonl(calib_exp_p)
+    dev_exp = _load_jsonl(dev_exp_p)
 
     # 2. Re-score expanded pools with frozen SEL32_OOF
     calib_s = _rescore_sel(
