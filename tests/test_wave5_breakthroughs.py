@@ -268,3 +268,29 @@ def test_exact_objective_and_adapter_gradients(
     assert all(p.grad is None for p in model.parameters() if not p.requires_grad)
     ce = v5.sft_loss(model, [((item.prompt, item.human), 1.0), ((item.prompt, item.human), 0.7)])
     torch.testing.assert_close(ce, ce_human * 0.85)
+
+
+def test_disentangle_nhe_ortho_keeps_default_pure_inali() -> None:
+    inali_nhe = Pair(
+        "El agua es muy buena.",
+        "Ni atl tlauel kwali wan xiwitl kenihkatsa onka.",
+        "es",
+        "nah",
+        "nhe",
+    )
+    ack_nhe = Pair(
+        "El hombre fue al pueblo.",
+        "Nopa tlacatl yajqui ipan altepetl huan quicojqui cintli.",
+        "es",
+        "nah",
+        "nhe",
+    )
+    inali_rows = list(v5.sft_rows(inali_nhe, synthetic=False, disentangle_nhe_ortho=True))
+    ack_rows = list(v5.sft_rows(ack_nhe, synthetic=False, disentangle_nhe_ortho=True))
+    assert len(inali_rows) == 2
+    assert "ortografía:" not in inali_rows[0]["messages"][0]["content"]
+    assert "ortografía: inali" in inali_rows[1]["messages"][0]["content"]
+    assert len(ack_rows) == 1
+    assert "ortografía: " in ack_rows[0]["messages"][0]["content"]
+    assert ack_rows[0]["messages"][1]["content"] == ack_nhe.tgt
+    assert ack_rows[0]["target_is_synthetic"] is False

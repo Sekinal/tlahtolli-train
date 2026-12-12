@@ -135,27 +135,34 @@ def inputs(args: argparse.Namespace) -> tuple[LeakGuardV4, list[Pair]]:
 
 
 @cache
-def inali(text: str) -> bool:
+def ortho(text: str) -> str:
     # v3 metadata can describe a whole document. Verify the individual sentence.
-    return detect_orthography(text).orthography.value == "inali"
+    return detect_orthography(text).orthography.value
 
 
-def targets(mono: Iterable[Row], gold: list[Pair], guard: LeakGuardV4) -> list[Target]:
-    pool = [
-        (p.variant, p.tgt)
-        for p in gold
-        if p.src_lang == "es"
-        and p.variant in VARS[:3]
-        and 8 <= len(p.tgt.split()) <= 25
-        and not guard.is_pair_leaked(p.src, p.tgt)[0]
-    ]
+def inali(text: str) -> bool:
+    return ortho(text) == "inali"
+
+
+def targets(
+    mono: Iterable[Row], gold: list[Pair], guard: LeakGuardV4, *, min_inali_nhe_words: int = 8
+) -> list[Target]:
+    pool: list[Target] = []
+    for p in gold:
+        if p.src_lang != "es" or p.variant not in VARS[:3]:
+            continue
+        w = len(p.tgt.split())
+        lo = min_inali_nhe_words if (p.variant == "nhe" and inali(p.tgt)) else 8
+        if lo <= w <= 25 and not guard.is_pair_leaked(p.src, p.tgt)[0]:
+            pool.append((p.variant, p.tgt))
     for row in mono:
         v, text = row["variant"], row["nah_text"]
+        if v not in ("nhe", "nlv") or not human(row) or not clean(text):
+            continue
+        w = len(text.split())
+        lo = min_inali_nhe_words if (v == "nhe" and inali(text)) else 8
         if (
-            v in ("nhe", "nlv")
-            and human(row)
-            and clean(text)
-            and 8 <= len(text.split()) <= 25
+            lo <= w <= 25
             and not mix.is_ui_l10n_source(row.get("source"))
             and not mix.is_noisy_spoken_transcript(row)
             and not guard.is_leaked(text)[0]
@@ -212,13 +219,27 @@ def integrity(src: str, hyp: str) -> bool:
     )
 
 
-def sft_rows(p: Pair, *, synthetic: bool) -> Iterator[Row]:
+_ORTHO_TAGS: dict[str, tuple[str, str]] = {
+    "inali": ("ortografía: inali", "inali orthography"),
+    "ack": ("ortografía: ack", "ack orthography"),
+    "sep": ("ortografía: sep", "sep orthography"),
+    "traditional": ("ortografía: tradicional", "traditional orthography"),
+}
+
+
+def sft_rows(p: Pair, *, synthetic: bool, disentangle_nhe_ortho: bool = False) -> Iterator[Row]:
     if synthetic and (p.tgt_lang != "nah" or p.src_lang not in ("en", "es")):
         raise ValueError("Only ES/EN sources may be synthetic")
-    prompts = [p.prompt()]
-    if p.tgt_lang == "nah" and p.variant == "nhe" and inali(p.tgt):
-        tag = "ortografía: inali" if p.src_lang == "es" else "inali orthography"
-        prompts.append(prompts[0].replace("(nhe))", f"(nhe), {tag})", 1))
+    base_prompt = p.prompt()
+    prompts = [base_prompt]
+    if p.tgt_lang == "nah" and p.variant == "nhe":
+        o = ortho(p.tgt)
+        if o == "inali":
+            tag = _ORTHO_TAGS["inali"][0 if p.src_lang == "es" else 1]
+            prompts.append(base_prompt.replace("(nhe))", f"(nhe), {tag})", 1))
+        elif disentangle_nhe_ortho and o in _ORTHO_TAGS:
+            tag = _ORTHO_TAGS[o][0 if p.src_lang == "es" else 1]
+            prompts = [base_prompt.replace("(nhe))", f"(nhe), {tag})", 1)]
     for prompt in prompts:
         yield {
             "messages": [
@@ -249,18 +270,30 @@ def capped(rows: list[Row]) -> list[Row]:
     return out
 
 
-def replay(gold: list[Pair], budget: int, rng: random.Random) -> list[Row]:
+def replay(
+    gold: list[Pair], budget: int, rng: random.Random, *, disentangle_nhe_ortho: bool = False
+) -> list[Row]:
     buckets: dict[str, list[Pair]] = defaultdict(list)
     for p in gold:
         buckets[p.stratum()].append(p)
     for group in buckets.values():
         rng.shuffle(group)
+    if disentangle_nhe_ortho:
+        for k, group in buckets.items():
+            if k.endswith(":nhe") and not k.startswith("nah->"):
+                group.sort(key=lambda pair: inali(pair.tgt))
     out: list[Row] = []
     while buckets and len(out) < budget:
         for k in list(buckets):
             if len(out) >= budget:
                 break
-            out.extend(sft_rows(buckets[k].pop(), synthetic=False))
+            out.extend(
+                sft_rows(
+                    buckets[k].pop(),
+                    synthetic=False,
+                    disentangle_nhe_ortho=disentangle_nhe_ortho,
+                )
+            )
             if not buckets[k]:
                 del buckets[k]
     return capped(out)
@@ -319,12 +352,14 @@ def qe_filter(pairs: list[Pair], qe: Oracle) -> list[Pair]:
 
 def read_pool(args: argparse.Namespace, guard: LeakGuardV4, gold: list[Pair]) -> list[Target]:
     mono = pl.read_parquet(checked(args.mono, MONO_HASH))
-    return targets(mono.iter_rows(named=True), gold, guard)
+    min_w = 4 if getattr(args, "disentangle_nhe_ortho", False) else 8
+    return targets(mono.iter_rows(named=True), gold, guard, min_inali_nhe_words=min_w)
 
 
 def build(args: argparse.Namespace) -> None:
     guard, gold = inputs(args)
     rng = random.Random(args.seed)
+    disentangle = bool(args.disentangle_nhe_ortho)
     selected = select_targets(read_pool(args, guard, gold), args.per_var, rng)
     gen, tok = frozen(args.champion, args.batch_size)
     pairs = bt_pairs(selected, gen, tok, guard)
@@ -334,8 +369,10 @@ def build(args: argparse.Namespace) -> None:
             *load_scorer(BACKBONE, args.qe_weights, "qe_head.pt", "cuda:0"), args.batch_size, 512
         )
         pairs = qe_filter(pairs, qe)
-    bt = capped([r for p in pairs for r in sft_rows(p, synthetic=True)])
-    gold_rows = replay(gold, len(bt), rng)
+    bt = capped(
+        [r for p in pairs for r in sft_rows(p, synthetic=True, disentangle_nhe_ortho=disentangle)]
+    )
+    gold_rows = replay(gold, len(bt), rng, disentangle_nhe_ortho=disentangle)
     if not bt or not gold_rows:
         raise ValueError("Insufficient clean BT or replay")
     rows = bt + gold_rows
@@ -347,7 +384,12 @@ def build(args: argparse.Namespace) -> None:
 
 
 def validate_sft(
-    rows: Iterable[Row], gold: list[Pair], pool: set[Target], guard: LeakGuardV4
+    rows: Iterable[Row],
+    gold: list[Pair],
+    pool: set[Target],
+    guard: LeakGuardV4,
+    *,
+    disentangle_nhe_ortho: bool = False,
 ) -> Iterator[Row]:
     """Rejoin every assistant string to an authenticated input, including reverse replay."""
     authentic = set(gold)
@@ -360,7 +402,11 @@ def validate_sft(
         p = Pair(src, tgt, sl, tl, row["variant"])
         bt = row["source_is_synthetic"]
         valid = (p.variant, p.tgt) in pool and integrity(tgt, src) if bt else p in authentic
-        if not valid or guard.is_pair_leaked(src, tgt)[0] or row not in sft_rows(p, synthetic=bt):
+        if (
+            not valid
+            or guard.is_pair_leaked(src, tgt)[0]
+            or row not in sft_rows(p, synthetic=bt, disentangle_nhe_ortho=disentangle_nhe_ortho)
+        ):
             raise ValueError("Unverified SFT row")
         yield row
 
@@ -517,6 +563,7 @@ def train_sft(args: argparse.Namespace) -> None:
             gold,
             set(read_pool(args, guard, gold)),
             guard,
+            disentangle_nhe_ortho=bool(args.disentangle_nhe_ortho),
         )
     )
     model, tok = student(args, 32)
@@ -564,6 +611,14 @@ def main() -> None:
             "--mono", type=Path, default=Path("data/mix_v3/backtrans_mono_source.parquet")
         )
         cmd.add_argument("--data", type=Path, default=Path("data/mix_v5/stage2_sft.parquet"))
+        cmd.add_argument(
+            "--disentangle-nhe-ortho",
+            action="store_true",
+            help=(
+                "Tag ack/sep/traditional nhe rows with explicit orthography so "
+                "default (nhe) stays pure authentic INALI."
+            ),
+        )
     bt.add_argument("--champion", required=True)
     bt.add_argument("--per-var", type=int, default=1500)
     bt.add_argument("--batch-size", type=int, default=32)
