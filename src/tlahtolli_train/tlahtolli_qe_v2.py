@@ -682,10 +682,23 @@ def main() -> None:
             args.backbone, device="cuda:0", grad_ckpt=not args.eval_only
         )
         apply_4b_rslora(model_ref, r=32, alpha=64.0)
-        if args.init_adapter is not None and (args.init_adapter / "adapter_state.pt").exists():
-            sd = torch.load(args.init_adapter / "adapter_state.pt", map_location="cuda:0")
-            model_ref.load_state_dict(sd, strict=False)
-            print(f"[qe-v2] Loaded init 4B adapter <- {args.init_adapter}", flush=True)
+        if args.init_adapter is not None:
+            from safetensors.torch import load_file as _st_load
+
+            st_p = args.init_adapter / "adapter_4b.safetensors"
+            pt_p = args.init_adapter / "adapter_state.pt"
+            if st_p.exists():
+                sd = _st_load(str(st_p), device="cuda:0")
+            elif pt_p.exists():
+                sd = torch.load(pt_p, map_location="cuda:0")
+            else:
+                raise FileNotFoundError(f"No adapter weights found in {args.init_adapter}")
+            q_inc = model_ref.load_state_dict(sd, strict=False)
+            print(
+                f"[qe-v2] Loaded init 4B adapter ({len(sd)} tensors, "
+                f"unexpected={len(q_inc.unexpected_keys)}) <- {args.init_adapter}",
+                flush=True,
+            )
         lm_body = getattr(model_ref, "model", model_ref)
         if hasattr(lm_body, "language_model"):
             lm_body = lm_body.language_model

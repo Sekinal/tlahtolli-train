@@ -465,13 +465,19 @@ def run_rerank(args: argparse.Namespace) -> None:
 
     qe_4b_map: dict[tuple[str, str, str, str, str], float] = {}
     if args.qe_4b_adapter is not None and args.qe_4b_head is not None:
+        from safetensors.torch import load_file as _st_load
+
         from tlahtolli_train.qwen35_4b_gspo import apply_4b_rslora
         from tlahtolli_train.tlahtolli_qe_4b import format_qe4b_text, score_qe4b_all
 
         qt0 = time.time()
         q4_model, q4_tok = load_qwen35_4b(args.preview_model, device="cuda:0", grad_ckpt=False)
         apply_4b_rslora(q4_model, r=32, alpha=64.0)
-        ad_sd = torch.load(args.qe_4b_adapter / "adapter_state.pt", map_location="cuda:0")
+        st_p = args.qe_4b_adapter / "adapter_4b.safetensors"
+        if st_p.exists():
+            ad_sd = _st_load(str(st_p), device="cuda:0")
+        else:
+            ad_sd = torch.load(args.qe_4b_adapter / "adapter_state.pt", map_location="cuda:0")
         q4_model.load_state_dict(ad_sd, strict=False)
         lm_body = getattr(q4_model, "model", q4_model)
         if hasattr(lm_body, "language_model"):
