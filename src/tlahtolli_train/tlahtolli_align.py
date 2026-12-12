@@ -172,6 +172,8 @@ def verify_links_with_qe4b(
     src_lang: str,
     tgt_lang: str,
     variant: str,
+    mixed_links: bool = False,
+    batch_size: int = 32,
 ) -> list[dict[str, Any]]:
     """Stage-2 Bidirectional `Tlahtolli-QE-4B-v1.5` cross-encoder verification filter!"""
     from safetensors.torch import load_file
@@ -182,6 +184,8 @@ def verify_links_with_qe4b(
     qm, qtok = load_qwen35_4b(qe_backbone, device="cuda:0", grad_ckpt=False)
     apply_4b_rslora(qm, r=32, alpha=64.0)
     sd = load_file(str(qe_adapter / "adapter_4b.safetensors"), device="cuda:0")
+    if mixed_links and set(sd) != {k for k, p in qm.named_parameters() if p.requires_grad}:
+        raise ValueError("QE adapter keys do not match the loaded rsLoRA backbone")
     qm.load_state_dict(sd, strict=False)
     lm = getattr(qm, "model", qm)
     if hasattr(lm, "language_model"):
@@ -196,10 +200,19 @@ def verify_links_with_qe4b(
     ).to("cuda:0")
     hd.load_state_dict(torch.load(qe_head, map_location="cuda:0"))
 
-    fwd_txts = [format_qe4b_text(lk["src"], lk["tgt"], src_lang, tgt_lang, variant) for lk in links]
-    rev_txts = [format_qe4b_text(lk["tgt"], lk["src"], tgt_lang, src_lang, variant) for lk in links]
-    sf = score_qe4b_all(lm, hd, qtok, fwd_txts, batch_size=32)
-    sr = score_qe4b_all(lm, hd, qtok, rev_txts, batch_size=32)
+    # Mixed corpus shards share one model load across directions and varieties.
+    fwd_txts: list[str] = []
+    rev_txts: list[str] = []
+    for lk in links:
+        sl, tl, var = (
+            (lk["src_lang"], lk["tgt_lang"], lk["variant"])
+            if mixed_links
+            else (src_lang, tgt_lang, variant)
+        )
+        fwd_txts.append(format_qe4b_text(lk["src"], lk["tgt"], sl, tl, var))
+        rev_txts.append(format_qe4b_text(lk["tgt"], lk["src"], tl, sl, var))
+    sf = score_qe4b_all(lm, hd, qtok, fwd_txts, batch_size=batch_size)
+    sr = score_qe4b_all(lm, hd, qtok, rev_txts, batch_size=batch_size)
 
     out: list[dict[str, Any]] = []
     for lk, qf, qr in zip(links, sf, sr, strict=True):
