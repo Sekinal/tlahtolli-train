@@ -110,26 +110,9 @@ def patch_qwen35_frontier_kernels(
     }
 
     if use_fla_conv:
-        from fla.modules.causal_conv1d import causal_conv1d as fla_causal_conv1d
-        from transformers.models.qwen3_5 import modeling_qwen3_5 as mq
+        from tlahtolli_train.frontier_stack import patch_gdn
 
-        def _fast_conv1d_fn(
-            x: torch.Tensor,
-            weight: torch.Tensor,
-            bias: torch.Tensor | None = None,
-            activation: str | None = None,
-            **_kwargs: Any,
-        ) -> torch.Tensor:
-            out, _ = fla_causal_conv1d(
-                x.transpose(1, 2).contiguous(),
-                weight,
-                bias,
-                activation=activation,
-                backend="triton",
-            )
-            return out.transpose(1, 2)
-
-        mq.causal_conv1d_fn = _fast_conv1d_fn
+        info["gdn"] = patch_gdn(model)
         info["use_fla_conv"] = True
 
     layers = model.model.language_model.layers
