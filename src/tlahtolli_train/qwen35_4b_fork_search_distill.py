@@ -280,6 +280,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Wave-2 AlphaZero Counterfactual Fork-Search Value Distillation"
     )
+    parser.add_argument("--phase", choices=["search", "train", "both"], default="both")
+    parser.add_argument("--fork-table-json", type=Path, default=None)
     parser.add_argument("--student-model", required=True)
     parser.add_argument("--specialist-model", default=None)
     parser.add_argument("--sft-parquet", type=Path, required=True)
@@ -308,6 +310,7 @@ def main() -> None:
     torch.cuda.manual_seed_all(args.seed)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
+    table_path = args.fork_table_json or (args.output_dir / "fork_table.json")
     sources = _load_authentic_sources(
         args.sft_parquet,
         args.benchmarks,
@@ -320,16 +323,36 @@ def main() -> None:
         flush=True,
     )
 
-    # Phase 1: Build exact action-value table with vLLM 0.30.0
-    fork_items = build_fork_value_table_vllm(
-        args.student_model,
-        args.specialist_model,
-        sources,
-        max_forks=2,
-        actions_per_fork=4,
-        max_gap=1.6,
-        min_value_gap=3.0,
-    )
+    if args.phase in ("search", "both"):
+        # Phase 1: Build exact action-value table with vLLM 0.30.0 and save cleanly to disk!
+        fork_items = build_fork_value_table_vllm(
+            args.student_model,
+            args.specialist_model,
+            sources,
+            max_forks=2,
+            actions_per_fork=4,
+            max_gap=1.6,
+            min_value_gap=3.0,
+        )
+        table_path.write_text(
+            json.dumps(
+                [
+                    {"prefix_ids": f.prefix_ids, "action_ids": f.action_ids, "q_values": f.q_values}
+                    for f in fork_items
+                ]
+            ),
+            encoding="utf-8",
+        )
+        print(f"[fork-distill] Saved {len(fork_items):,} forks -> {table_path}", flush=True)
+        if args.phase == "search":
+            return
+    else:
+        raw_t = json.loads(table_path.read_text(encoding="utf-8"))
+        fork_items = [
+            ForkValueItem(r["prefix_ids"], r["action_ids"], r["q_values"]) for r in raw_t
+        ]
+        print(f"[fork-distill] Loaded {len(fork_items):,} cached forks <- {table_path}", flush=True)
+
     if len(fork_items) < 32:
         raise RuntimeError(f"Too few consequential forks ({len(fork_items)})")
 
