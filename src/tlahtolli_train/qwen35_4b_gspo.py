@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 from tlahtolli_train.b300_engine import (
     build_frontier_optimizers,
     lr_schedule_multiplier,
-    patch_qwen35_frontier_kernels,
 )
 from tlahtolli_train.eval_chrf import evaluate_suite
 from tlahtolli_train.qwen4_engine import get_rslora_classes
@@ -105,17 +104,12 @@ def load_qwen35_4b(
         )
     model = model.to(device)
     try:
-        kinfo = patch_qwen35_frontier_kernels(
-            model,
-            precision="bf16",
-            use_compile=False,
-            use_fla_conv=True,
-            use_fla_norm=True,
-            use_liger_ce=False,
-        )
-        print(f"[4b-gspo] Patched FLA Triton kernels: {kinfo}", flush=True)
+        from tlahtolli_train.frontier_stack import patch_gdn
+
+        kinfo = patch_gdn(model)
+        print(f"[4b-gspo] Patched frontier Triton GDN kernels: {kinfo}", flush=True)
     except Exception as exc:
-        print(f"[4b-gspo] FLA kernel patch skipped ({exc}); using SDPA fallback.", flush=True)
+        print(f"[4b-gspo] Frontier GDN patch skipped ({exc}); using fallback.", flush=True)
 
     _set_use_cache(model, False)
     if hasattr(model, "generation_config") and model.generation_config is not None:
@@ -168,9 +162,7 @@ def merge_4b_rslora(model: Any) -> int:
 @contextlib.contextmanager
 def disable_4b_rslora(model: Any) -> Generator[None]:
     wrapped = [
-        mod
-        for mod in model.modules()
-        if getattr(mod, "_tlahtolli_rslora_kind", "") == "linear"
+        mod for mod in model.modules() if getattr(mod, "_tlahtolli_rslora_kind", "") == "linear"
     ]
     prev = [bool(getattr(m, "adapter_enabled", True)) for m in wrapped]
     try:
@@ -428,9 +420,7 @@ def main() -> None:
         flush=True,
     )
 
-    model, tokenizer = load_qwen35_4b(
-        args.model, device="cuda:0", grad_ckpt=not args.no_grad_ckpt
-    )
+    model, tokenizer = load_qwen35_4b(args.model, device="cuda:0", grad_ckpt=not args.no_grad_ckpt)
     stats = apply_4b_rslora(model, r=args.r, alpha=args.alpha)
     print(f"[4b-gspo] Loaded {args.model} | rsLoRA={stats} in {time.time() - t0:.1f}s", flush=True)
 
