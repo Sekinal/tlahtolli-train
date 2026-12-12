@@ -31,8 +31,15 @@ import polars as pl
 import torch
 import torch.nn.functional as F
 
+from tlahtolli_train.b300_engine import build_frontier_optimizers
 from tlahtolli_train.orthography import dedup_key, to_inali_norm
 from tlahtolli_train.qwen35_4b_counterfactual_selfplay import make_minimal_counterfactual
+from tlahtolli_train.qwen35_4b_gspo import (
+    _export_merged_copy,
+    _save_adapter_state,
+    apply_4b_rslora,
+    load_qwen35_4b,
+)
 
 
 def _maybe_prefix(texts: list[str], prefix: str) -> list[str]:
@@ -47,12 +54,15 @@ def encode_texts(
     texts: list[str],
     *,
     prefix: str = "",
+    pool: str = "mean",
     batch_size: int = 128,
     max_length: int = 128,
     device: str = "cuda:0",
 ) -> torch.Tensor:
     """Encode list of texts into L2-normalized float32 embeddings `(N, D)` on CPU."""
     model.eval()
+    if pool == "last":
+        tokenizer.padding_side = "left"
     prefixed = _maybe_prefix(texts, prefix)
     embs: list[torch.Tensor] = []
     with torch.inference_mode():
@@ -66,15 +76,20 @@ def encode_texts(
                 max_length=max_length,
             ).to(device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                kw = {"use_cache": False} if pool == "last" else {}
                 out = model(
                     input_ids=enc["input_ids"],
                     attention_mask=enc["attention_mask"],
                     return_dict=True,
+                    **kw,
                 )
-            mask = enc["attention_mask"].unsqueeze(-1).float()
-            pooled = (out.last_hidden_state.float() * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(
-                1e-6
-            )
+            if pool == "last":
+                pooled = out.last_hidden_state[:, -1, :].float()
+            else:
+                mask = enc["attention_mask"].unsqueeze(-1).float()
+                pooled = (out.last_hidden_state.float() * mask).sum(dim=1) / mask.sum(
+                    dim=1
+                ).clamp_min(1e-6)
             embs.append(F.normalize(pooled, p=2, dim=-1).cpu())
     return torch.cat(embs, dim=0)
 
@@ -85,9 +100,12 @@ def _forward_pool_norm(
     texts: list[str],
     *,
     prefix: str,
+    pool: str,
     max_length: int,
     device: str,
 ) -> torch.Tensor:
+    if pool == "last":
+        tokenizer.padding_side = "left"
     enc = tokenizer(
         _maybe_prefix(texts, prefix),
         return_tensors="pt",
@@ -96,13 +114,18 @@ def _forward_pool_norm(
         max_length=max_length,
     ).to(device)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        kw = {"use_cache": False} if pool == "last" else {}
         out = model(
             input_ids=enc["input_ids"],
             attention_mask=enc["attention_mask"],
             return_dict=True,
+            **kw,
         )
-    mask = enc["attention_mask"].unsqueeze(-1).float()
-    pooled = (out.last_hidden_state.float() * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1e-6)
+    if pool == "last":
+        pooled = out.last_hidden_state[:, -1, :].float()
+    else:
+        mask = enc["attention_mask"].unsqueeze(-1).float()
+        pooled = (out.last_hidden_state.float() * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1e-6)
     return F.normalize(pooled, p=2, dim=-1)
 
 
@@ -122,6 +145,8 @@ def evaluate_bouquet_retrieval(
     benchmarks: dict[str, list[dict[str, str]]],
     *,
     prefix: str,
+    pool: str = "mean",
+    batch_size: int = 128,
     split_tag: str = "dev",
     max_samples: int = 0,
     device: str = "cuda:0",
@@ -138,8 +163,12 @@ def evaluate_bouquet_retrieval(
             continue
         srcs = [r["src"] for r in rows]
         tgts = [r["tgt"] for r in rows]
-        se = encode_texts(model, tokenizer, srcs, prefix=prefix, device=device)
-        te = encode_texts(model, tokenizer, tgts, prefix=prefix, device=device)
+        se = encode_texts(
+            model, tokenizer, srcs, prefix=prefix, pool=pool, batch_size=batch_size, device=device
+        )
+        te = encode_texts(
+            model, tokenizer, tgts, prefix=prefix, pool=pool, batch_size=batch_size, device=device
+        )
 
         cos_mat = (se @ te.T).numpy()
         mar_mat = ratio_margin_matrix(se, te, k=4)
@@ -352,6 +381,8 @@ def _mine_hard_negatives(
     pairs: list[dict[str, str]],
     *,
     prefix: str,
+    pool: str = "mean",
+    batch_size: int = 256,
     device: str = "cuda:0",
 ) -> list[str]:
     """Mine hard non-translation `x` neighbors for each `y` using exact GPU cosine top-16."""
@@ -361,8 +392,12 @@ def _mine_hard_negatives(
     kxs = [p["kx"] for p in pairs]
     kys = [p["ky"] for p in pairs]
 
-    ex = encode_texts(model, tokenizer, xs, prefix=prefix, batch_size=256, device=device)
-    ey = encode_texts(model, tokenizer, ys, prefix=prefix, batch_size=256, device=device)
+    ex = encode_texts(
+        model, tokenizer, xs, prefix=prefix, pool=pool, batch_size=batch_size, device=device
+    )
+    ey = encode_texts(
+        model, tokenizer, ys, prefix=prefix, pool=pool, batch_size=batch_size, device=device
+    )
     ex_g = ex.to(device=device, dtype=torch.float16)
     ey_g = ey.to(device=device, dtype=torch.float16)
 
@@ -408,6 +443,9 @@ def main() -> None:
     p.add_argument("--contrasts-key", type=Path, default=None)
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--eval-only", action="store_true")
+    p.add_argument("--qwen4b-rslora", action="store_true")
+    p.add_argument("--pool", choices=["mean", "last"], default="mean")
+    p.add_argument("--max-pairs", type=int, default=0)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--logical-batch", type=int, default=1024)
     p.add_argument("--micro-batch", type=int, default=64)
@@ -425,15 +463,35 @@ def main() -> None:
     torch.cuda.manual_seed_all(args.seed)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    tokenizer = AutoTokenizer.from_pretrained(args.init_model)
-    model = AutoModel.from_pretrained(args.init_model, dtype=torch.bfloat16).to("cuda:0")
+    full_model: Any = None
+    if args.qwen4b_rslora:
+        full_model, tokenizer = load_qwen35_4b(
+            args.init_model, device="cuda:0", grad_ckpt=(not args.eval_only)
+        )
+        if not args.eval_only:
+            stats = apply_4b_rslora(full_model, r=32, alpha=64.0)
+            print(f"[embed] Qwen3.5-4B rsLoRA={stats}", flush=True)
+        model = getattr(full_model, "model", full_model)
+        if hasattr(model, "language_model"):
+            model = model.language_model
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(args.init_model)
+        model = AutoModel.from_pretrained(args.init_model, dtype=torch.bfloat16).to("cuda:0")
+    eval_bs = 32 if args.qwen4b_rslora else 128
     benchmarks: dict[str, list[dict[str, str]]] = json.loads(
         args.benchmarks.read_text(encoding="utf-8")
     )
 
     # Epoch 0 zero-shot baseline!
     ep0 = evaluate_bouquet_retrieval(
-        model, tokenizer, benchmarks, prefix=args.prefix, split_tag="dev", device="cuda:0"
+        model,
+        tokenizer,
+        benchmarks,
+        prefix=args.prefix,
+        pool=args.pool,
+        batch_size=eval_bs,
+        split_tag="dev",
+        device="cuda:0",
     )
     print(
         f"[embed] EPOCH 0 ({args.init_model}): xSIM_err={ep0['macro_xsim_err']:.2f}% "
@@ -450,7 +508,7 @@ def main() -> None:
         msg = "--sft-parquet and --pivot-parquet are required unless --eval-only is set!"
         raise ValueError(msg)
 
-    if hasattr(model, "gradient_checkpointing_enable"):
+    if not args.qwen4b_rslora and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
 
     pairs = _build_zero_leakage_bitext_pairs(
@@ -460,6 +518,9 @@ def main() -> None:
         args.contrasts_key,
         seed=args.seed,
     )
+    if args.max_pairs > 0 and len(pairs) > args.max_pairs:
+        pairs = pairs[: args.max_pairs]
+        print(f"[embed] Subsampled to {len(pairs):,} pairs (--max-pairs)", flush=True)
     # Precompute ES/EN minimal semantic counterfactual hard negatives (keeping authentic NAH pure!)
     cf_negs: list[str] = []
     for pr in pairs:
@@ -475,7 +536,19 @@ def main() -> None:
 
     total_steps = args.epochs * max(1, len(pairs) // args.logical_batch)
     warmup = max(1, int(0.08 * total_steps))
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    opt_frontier: Any = None
+    opt_std: Any = None
+    if args.qwen4b_rslora:
+        opt_frontier, _ = build_frontier_optimizers(
+            full_model,
+            optimizer="adamw",
+            lr=args.lr,
+            embed_lr=args.lr,
+            weight_decay=0.01,
+            fp32_master_weights=True,
+        )
+    else:
+        opt_std = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
 
     best_xsim = float(ep0["macro_xsim_err"])
     global_step = 0
@@ -485,7 +558,13 @@ def main() -> None:
     for epoch in range(1, args.epochs + 1):
         if epoch >= 2:
             mined_negs = _mine_hard_negatives(
-                model, tokenizer, pairs, prefix=args.prefix, device="cuda:0"
+                model,
+                tokenizer,
+                pairs,
+                prefix=args.prefix,
+                pool=args.pool,
+                batch_size=(64 if args.qwen4b_rslora else 256),
+                device="cuda:0",
             )
 
         order = list(range(len(pairs)))
@@ -500,8 +579,11 @@ def main() -> None:
             else:
                 prog = (global_step - warmup) / float(max(1, total_steps - warmup))
                 mult = 0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * prog))
-            for pg in opt.param_groups:
-                pg["lr"] = args.lr * mult
+            if opt_frontier is not None:
+                opt_frontier.set_lr_multiplier(mult)
+            else:
+                for pg in opt_std.param_groups:
+                    pg["lr"] = args.lr * mult
 
             b_idxs = order[bi * args.logical_batch : (bi + 1) * args.logical_batch]
             b_x = [pairs[i]["x"] for i in b_idxs]
@@ -521,6 +603,7 @@ def main() -> None:
                             tokenizer,
                             b_x[s:e],
                             prefix=args.prefix,
+                            pool=args.pool,
                             max_length=args.max_length,
                             device="cuda:0",
                         )
@@ -531,6 +614,7 @@ def main() -> None:
                             tokenizer,
                             b_y[s:e],
                             prefix=args.prefix,
+                            pool=args.pool,
                             max_length=args.max_length,
                             device="cuda:0",
                         )
@@ -570,7 +654,10 @@ def main() -> None:
 
             # === GradCache Pass 2: Microbatch re-forward + auxiliary orth & hard-neg losses ===
             model.train()
-            opt.zero_grad()
+            if opt_frontier is not None:
+                opt_frontier.zero_grad()
+            else:
+                opt_std.zero_grad()
             n_mb = math.ceil(bsz / float(args.micro_batch))
             orth_acc = 0.0
             hard_acc = 0.0
@@ -581,6 +668,7 @@ def main() -> None:
                     tokenizer,
                     b_x[s:e],
                     prefix=args.prefix,
+                    pool=args.pool,
                     max_length=args.max_length,
                     device="cuda:0",
                 )
@@ -589,6 +677,7 @@ def main() -> None:
                     tokenizer,
                     b_y[s:e],
                     prefix=args.prefix,
+                    pool=args.pool,
                     max_length=args.max_length,
                     device="cuda:0",
                 )
@@ -609,6 +698,7 @@ def main() -> None:
                         tokenizer,
                         orth_txts,
                         prefix=args.prefix,
+                        pool=args.pool,
                         max_length=args.max_length,
                         device="cuda:0",
                     )
@@ -634,6 +724,7 @@ def main() -> None:
                         tokenizer,
                         hn_txts,
                         prefix=args.prefix,
+                        pool=args.pool,
                         max_length=args.max_length,
                         device="cuda:0",
                     )
@@ -645,8 +736,11 @@ def main() -> None:
 
                 surrogate.backward()
 
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            if opt_frontier is not None:
+                opt_frontier.step(max_grad_norm=1.0)
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt_std.step()
 
             if global_step % 10 == 0 or bi == 0 or bi == n_batches - 1:
                 print(
@@ -658,7 +752,14 @@ def main() -> None:
 
         # End-of-epoch zero-leakage Meta BOUQuET dev retrieval audit!
         ep_res = evaluate_bouquet_retrieval(
-            model, tokenizer, benchmarks, prefix=args.prefix, split_tag="dev", device="cuda:0"
+            model,
+            tokenizer,
+            benchmarks,
+            prefix=args.prefix,
+            pool=args.pool,
+            batch_size=eval_bs,
+            split_tag="dev",
+            device="cuda:0",
         )
         (args.output_dir / f"eval_epoch_{epoch}.json").write_text(
             json.dumps(ep_res, indent=2), encoding="utf-8"
@@ -674,13 +775,22 @@ def main() -> None:
             best_xsim = float(ep_res["macro_xsim_err"])
             best_dir = args.output_dir / "best_embed"
             best_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(best_dir, safe_serialization=True)
-            tokenizer.save_pretrained(best_dir)
+            if args.qwen4b_rslora:
+                _save_adapter_state(
+                    full_model,
+                    args.output_dir / "best_adapter",
+                    {"epoch": epoch, "macro_xsim_err": best_xsim},
+                )
+                _export_merged_copy(full_model, tokenizer, args.init_model, best_dir)
+            else:
+                model.save_pretrained(best_dir, safe_serialization=True)
+                tokenizer.save_pretrained(best_dir)
             (best_dir / "embed_meta.json").write_text(
                 json.dumps(
                     {
                         "init_model": args.init_model,
                         "prefix": args.prefix,
+                        "pool": args.pool,
                         "epoch": epoch,
                         "macro_xsim_err": best_xsim,
                         "macro_r1_margin": ep_res["macro_r1_margin"],
