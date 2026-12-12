@@ -39,13 +39,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import polars as pl
 import torch
 import torch.nn.functional as F
 
 from tlahtolli_train.b300_engine import build_frontier_optimizers, lr_schedule_multiplier
 from tlahtolli_train.eval_chrf import clean_generation, evaluate_suite
-from tlahtolli_train.orthography import dedup_key
+from tlahtolli_train.qwen4_gspo import build_zero_leakage_rl_pool
 from tlahtolli_train.qwen35_4b_gspo import (
     _export_merged_copy,
     _render_4b_prompt_ids,
@@ -73,47 +72,17 @@ def _load_authentic_sources(
     direction_mode: str,
     seed: int,
 ) -> list[dict[str, str]]:
-    benchmarks: dict[str, list[dict[str, str]]] = json.loads(
-        benchmarks_path.read_text(encoding="utf-8")
-    )
-    banned: set[str] = set()
-    for rows in benchmarks.values():
-        for r in rows:
-            banned.add(dedup_key(r["src"]))
-            banned.add(dedup_key(r["tgt"]))
-
-    df = pl.read_parquet(sft_parquet)
-    to_nah: list[dict[str, str]] = []
-    from_nah: list[dict[str, str]] = []
-    seen: set[str] = set()
-
-    for row in df.iter_rows(named=True):
-        task = str(row.get("task") or "")
-        if "translate" not in task and "parallel" not in task:
-            continue
-        msgs = row.get("messages")
-        if not isinstance(msgs, list) or len(msgs) < 2:
-            continue
-        p = str(msgs[0].get("content") or "").strip()
-        r = str(msgs[1].get("content") or "").strip()
-        if len(r) < 12 or len(r) > 240 or len(p) > 400:
-            continue
-        kr = dedup_key(r)
-        if kr in banned or kr in seen:
-            continue
-        # Detect direction from prompt cleanly
-        low = p.lower()
-        is_to_nah = ("to nahuatl" in low) or ("al náhuatl" in low) or ("a náhuatl" in low)
-        is_from_nah = ("from nahuatl" in low) or ("del náhuatl" in low) or ("de náhuatl" in low)
-        if not (is_to_nah or is_from_nah):
-            continue
-        seen.add(kr)
-        rec = {"prompt": p, "reference": r, "dir": "to_nah" if is_to_nah else "from_nah"}
-        if is_to_nah:
-            to_nah.append(rec)
-        else:
-            from_nah.append(rec)
-
+    pool = build_zero_leakage_rl_pool(sft_parquet, None, benchmarks_path, seed=seed)
+    to_nah = [
+        {"prompt": it.prompt_text, "reference": it.reference, "dir": "to_nah"}
+        for it in pool
+        if it.tgt_lang == "nah" and 12 <= len(it.reference) <= 240
+    ]
+    from_nah = [
+        {"prompt": it.prompt_text, "reference": it.reference, "dir": "from_nah"}
+        for it in pool
+        if it.src_lang == "nah" and 12 <= len(it.reference) <= 240
+    ]
     rng = random.Random(seed)
     rng.shuffle(to_nah)
     rng.shuffle(from_nah)
@@ -229,8 +198,7 @@ def build_fork_value_table_vllm(
             f_idx = len(raw_forks)
             raw_forks.append((i, prefix, act_list, base_sc))
             alt_jobs.extend(
-                (f_idx, slot_i, [*prefix, act_list[slot_i]])
-                for slot_i in range(1, len(act_list))
+                (f_idx, slot_i, [*prefix, act_list[slot_i]]) for slot_i in range(1, len(act_list))
             )
             if len(sel_pos) >= max_forks:
                 break
