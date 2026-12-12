@@ -524,7 +524,7 @@ def fit[T](
                     )
                 (out / f"dev-{step}.json").write_text(json.dumps(report, ensure_ascii=False))
                 log.update({k: v for k, v in report.items() if k.startswith("mean_")})
-                score_all = float(report.get("mean_all", -1.0))
+                score_all = float(report.get("mean_chrfpp_all", report.get("mean_all", -1.0)))
                 if math.isfinite(score_all) and score_all > best_score:
                     best_score = score_all
                     best_step = step
