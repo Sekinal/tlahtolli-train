@@ -13,7 +13,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from tlahtolli_train.b300_engine import patch_qwen35_frontier_kernels
 from tlahtolli_train.orthography import to_inali_norm
 from tlahtolli_train.qwen4_engine import (
     Qwen4AdapterConfig,
@@ -331,14 +330,12 @@ def main() -> None:
         )
         if hasattr(text_cfg, "use_cache"):
             text_cfg.use_cache = True
-        patch_qwen35_frontier_kernels(
-            model,
-            precision="bf16",
-            use_compile=False,
-            use_fla_conv=True,
-            use_fla_norm=True,
-            use_liger_ce=False,
-        )
+        try:
+            from tlahtolli_train.frontier_stack import patch_gdn
+
+            print(f"[eval] Patched frontier Triton GDN: {patch_gdn(model)}", flush=True)
+        except Exception as exc:
+            print(f"[eval] Frontier GDN patch skipped ({exc})", flush=True)
 
     if hasattr(model, "generation_config") and model.generation_config is not None:
         model.generation_config.do_sample = False
