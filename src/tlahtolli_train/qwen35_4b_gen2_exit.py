@@ -128,10 +128,12 @@ def _eval_dev_splits(
 ) -> tuple[float, dict[str, Any]]:
     """Evaluate zero-leakage dev splits matching `direction_mode`."""
     all_dev = [k for k in sorted(benchmarks) if "_dev_" in k]
+    to_nah_suf = ("_to_nah", "_to_nhe", "_to_azz", "_to_nlv")
+    from_nah_suf = ("_to_es", "_to_en")
     if direction_mode == "to_nah":
-        splits = [k for k in all_dev if k.endswith("_to_nah")]
+        splits = [k for k in all_dev if k.endswith(to_nah_suf)]
     elif direction_mode == "from_nah":
-        splits = [k for k in all_dev if "_nah_to_" in k]
+        splits = [k for k in all_dev if k.endswith(from_nah_suf)]
     else:
         splits = all_dev
 
@@ -144,11 +146,14 @@ def _eval_dev_splits(
         batch_size=32,
         max_new_tokens=160,
     )
+    per_split: dict[str, Any] = res["benchmarks"]
     to_r, to_i, fr_r = [], [], []
     am = 0.0
     for sp in splits:
-        sc = res[sp]
-        if sp.endswith("_to_nah"):
+        if sp not in per_split:
+            continue
+        sc = per_split[sp]
+        if sp.endswith(to_nah_suf):
             to_r.append(float(sc["chrfpp"]))
             to_i.append(float(sc["chrfpp_inali"]))
             if sp == "americasnlp2021_dev_es_to_nah":
@@ -170,7 +175,7 @@ def _eval_dev_splits(
         "to_nah_inali": round(mi, 2),
         "from_nah": round(mf, 2),
         "amnlp_chrf": round(am, 2),
-        "splits": res,
+        "splits": per_split,
     }
     return primary, summary
 
