@@ -32,7 +32,6 @@ import torch
 import torch.nn.functional as F
 
 from tlahtolli_train.orthography import dedup_key, to_inali_norm
-from tlahtolli_train.qwen4_gspo import build_zero_leakage_rl_pool
 from tlahtolli_train.qwen35_4b_counterfactual_selfplay import make_minimal_counterfactual
 
 
@@ -227,16 +226,42 @@ def _build_zero_leakage_bitext_pairs(
     nah_to_es: dict[str, str] = {}
     nah_to_en: dict[str, str] = {}
 
-    # 1. Stage-2 authentic living Nahuatl parallel corpus
-    raw_sft = build_zero_leakage_rl_pool(sft_parquet, None, benchmarks_path, seed=seed)
-    for it in raw_sft:
-        if it.src_lang == "nah":
-            nah, other, olang = it.src_text.strip(), it.reference.strip(), it.tgt_lang
-        elif it.tgt_lang == "nah":
-            nah, other, olang = it.reference.strip(), it.src_text.strip(), it.src_lang
-        else:
+    # 1. Stage-2 authentic living Nahuatl parallel corpus (ALL ES<->NAH & EN<->NAH tasks!)
+    mt_tasks = {
+        "mt_gold_to_nah",
+        "mt_gold_from_nah",
+        "mt_silver_to_nah",
+        "mt_silver_from_nah",
+        "tail_variant_mt",
+    }
+    sft_df = pl.read_parquet(sft_parquet)
+    for row in sft_df.iter_rows(named=True):
+        task = str(row.get("task") or "")
+        if task not in mt_tasks:
             continue
-        if not (10 <= len(nah) <= 260 and 10 <= len(other) <= 260):
+        msgs = row.get("messages") or []
+        if len(msgs) < 2:
+            continue
+        user_txt = str(msgs[0].get("content") or "")
+        asst_txt = str(msgs[1].get("content") or "").strip()
+        if "\n" not in user_txt or not asst_txt:
+            continue
+        instr, src_body = user_txt.split("\n", 1)
+        instr_l = instr.lower()
+        src_body = src_body.strip()
+        var = str(row.get("variant") or "unknown").strip().lower()
+        is_en = (
+            "english" in instr_l
+            or "translate" in instr_l
+            or "inglés" in instr_l
+            or "ingles" in instr_l
+        )
+        olang = "en" if is_en else "es"
+        if task.endswith("_from_nah"):
+            nah, other = src_body, asst_txt
+        else:
+            other, nah = src_body, asst_txt
+        if not (10 <= len(nah) <= 280 and 10 <= len(other) <= 280):
             continue
         kn, ko = dedup_key(nah), dedup_key(other)
         if kn in banned or ko in banned or (kn, ko) in seen:
@@ -247,14 +272,14 @@ def _build_zero_leakage_bitext_pairs(
             "y": nah,
             "x_lang": olang,
             "y_lang": "nah",
-            "variant": it.variant,
+            "variant": var,
             "kx": ko,
             "ky": kn,
         }
         if olang == "es":
             es_nah.append(rec)
             nah_to_es.setdefault(kn, other)
-        elif olang == "en":
+        else:
             en_nah.append(rec)
             nah_to_en.setdefault(kn, other)
 
