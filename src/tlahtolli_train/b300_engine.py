@@ -117,30 +117,42 @@ def patch_qwen35_frontier_kernels(
 
     layers = model.model.language_model.layers
     if use_fla_norm:
-        from fla.modules.norm.fused_norm_gate import rms_norm_gated as fla_rms_norm_gated
+        fla_rms_norm_gated: Any = None
+        try:
+            from fla.modules.fused_norm_gate import rms_norm_gated as fla_rms_norm_gated
+        except ImportError:
+            try:
+                from fla.modules.norm.fused_norm_gate import (
+                    rms_norm_gated as fla_rms_norm_gated,
+                )
+            except ImportError:
+                fla_rms_norm_gated = None
 
         norm_count = 0
-        for layer in layers:
-            if hasattr(layer, "linear_attn") and hasattr(layer.linear_attn, "norm"):
-                nm = layer.linear_attn.norm
+        if fla_rms_norm_gated is not None:
+            for layer in layers:
+                if hasattr(layer, "linear_attn") and hasattr(layer.linear_attn, "norm"):
+                    nm = layer.linear_attn.norm
 
-                def _make_fast_norm(
-                    mod: nn.Module,
-                ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-                    def _fast_norm(hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-                        return fla_rms_norm_gated(
-                            hidden_states,
-                            gate,
-                            mod.weight,
-                            None,
-                            activation="swish",
-                            eps=mod.variance_epsilon,
-                        )
+                    def _make_fast_norm(
+                        mod: nn.Module,
+                    ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+                        def _fast_norm(
+                            hidden_states: torch.Tensor, gate: torch.Tensor
+                        ) -> torch.Tensor:
+                            return fla_rms_norm_gated(
+                                hidden_states,
+                                gate,
+                                mod.weight,
+                                None,
+                                activation="swish",
+                                eps=mod.variance_epsilon,
+                            )
 
-                    return _fast_norm
+                        return _fast_norm
 
-                nm.forward = _make_fast_norm(nm)
-                norm_count += 1
+                    nm.forward = _make_fast_norm(nm)
+                    norm_count += 1
         info["use_fla_norm"] = norm_count > 0
         info["patched_gdn_norms"] = norm_count
 
