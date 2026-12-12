@@ -133,6 +133,8 @@ def patch_qwen35_frontier_kernels(
             for layer in layers:
                 if hasattr(layer, "linear_attn") and hasattr(layer.linear_attn, "norm"):
                     nm = layer.linear_attn.norm
+                    if not hasattr(nm, "variance_epsilon"):
+                        continue
 
                     def _make_fast_norm(
                         mod: nn.Module,
