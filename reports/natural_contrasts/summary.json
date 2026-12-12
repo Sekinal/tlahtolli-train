@@ -1,0 +1,30 @@
+{
+  "purpose": "Training diagnostics only. Unverified alignments. Comparisons share rows.",
+  "pivot_sha256": "72d8e5a392b690c041f6a3f010c861fe415558576579ab5f0334b580c097bf95",
+  "pivot_rows": 50000,
+  "exact_stage2_mt": {
+    "es_to_nah=0,nah_to_es=1": 13632,
+    "es_to_nah=1,nah_to_es=1": 19625,
+    "es_to_nah=1,nah_to_es=0": 13668,
+    "es_to_nah=0,nah_to_es=0": 3075
+  },
+  "same_es_variant_multiple_rows": 1862,
+  "one_token_pairs": 235,
+  "comparisons": 221,
+  "variants": {
+    "nhi": 218,
+    "azz": 3
+  },
+  "unique_es": 32,
+  "raw_and_inali_changed_wins": 115,
+  "raw": {
+    "changed_wins": 118,
+    "ties": 0,
+    "unique_es_changed_wins": 29
+  },
+  "inali": {
+    "changed_wins": 118,
+    "ties": 0,
+    "unique_es_changed_wins": 29
+  }
+}
