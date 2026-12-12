@@ -443,6 +443,7 @@ def main() -> None:
     p.add_argument("--contrasts-key", type=Path, default=None)
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--eval-only", action="store_true")
+    p.add_argument("--eval-split", choices=["dev", "test"], default="dev")
     p.add_argument("--qwen4b-rslora", action="store_true")
     p.add_argument("--pool", choices=["mean", "last"], default="mean")
     p.add_argument("--max-pairs", type=int, default=0)
@@ -490,17 +491,19 @@ def main() -> None:
         prefix=args.prefix,
         pool=args.pool,
         batch_size=eval_bs,
-        split_tag="dev",
+        split_tag=args.eval_split,
         device="cuda:0",
     )
     print(
-        f"[embed] EPOCH 0 ({args.init_model}): xSIM_err={ep0['macro_xsim_err']:.2f}% "
+        f"[embed] EPOCH 0 ({args.init_model} | {args.eval_split}): "
+        f"xSIM_err={ep0['macro_xsim_err']:.2f}% "
         f"(->NAH={ep0['to_nah_xsim_err']:.2f}%, NAH->={ep0['from_nah_xsim_err']:.2f}%) | "
         f"R@1_mar={ep0['macro_r1_margin']:.2f}% R@1_cos={ep0['macro_r1_cosine']:.2f}% "
         f"R@5={ep0['macro_r5_margin']:.2f}% MRR={ep0['macro_mrr']:.2f}%",
         flush=True,
     )
-    (args.output_dir / "eval_epoch_0.json").write_text(json.dumps(ep0, indent=2), encoding="utf-8")
+    out_ep0 = f"eval_{args.eval_split}_epoch_0.json" if args.eval_only else "eval_epoch_0.json"
+    (args.output_dir / out_ep0).write_text(json.dumps(ep0, indent=2), encoding="utf-8")
     if args.eval_only:
         return
 

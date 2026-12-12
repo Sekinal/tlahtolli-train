@@ -31,6 +31,8 @@ def align_documents_dp(
     tokenizer: Any,
     *,
     prefix: str = "",
+    pool: str = "mean",
+    batch_size: int = 128,
     band: int = 40,
     merge_penalty: float = 0.15,
     skip_penalty: float = -0.25,
@@ -45,20 +47,44 @@ def align_documents_dp(
     src_2 = [f"{src_sents[i]} {src_sents[i + 1]}" for i in range(max(0, n - 1))]
     tgt_2 = [f"{tgt_sents[j]} {tgt_sents[j + 1]}" for j in range(max(0, m - 1))]
 
-    e_s1 = encode_texts(model, tokenizer, src_sents, prefix=prefix, device=device)
-    e_t1 = encode_texts(model, tokenizer, tgt_sents, prefix=prefix, device=device)
+    e_s1 = encode_texts(
+        model, tokenizer, src_sents, prefix=prefix, pool=pool, batch_size=batch_size, device=device
+    )
+    e_t1 = encode_texts(
+        model, tokenizer, tgt_sents, prefix=prefix, pool=pool, batch_size=batch_size, device=device
+    )
     m_11 = ratio_margin_matrix(e_s1, e_t1, k=4)
 
     m_21 = (
         ratio_margin_matrix(
-            encode_texts(model, tokenizer, src_2, prefix=prefix, device=device), e_t1, k=4
+            encode_texts(
+                model,
+                tokenizer,
+                src_2,
+                prefix=prefix,
+                pool=pool,
+                batch_size=batch_size,
+                device=device,
+            ),
+            e_t1,
+            k=4,
         )
         if src_2
         else np.zeros((0, m), dtype=np.float64)
     )
     m_12 = (
         ratio_margin_matrix(
-            e_s1, encode_texts(model, tokenizer, tgt_2, prefix=prefix, device=device), k=4
+            e_s1,
+            encode_texts(
+                model,
+                tokenizer,
+                tgt_2,
+                prefix=prefix,
+                pool=pool,
+                batch_size=batch_size,
+                device=device,
+            ),
+            k=4,
         )
         if tgt_2
         else np.zeros((n, 0), dtype=np.float64)

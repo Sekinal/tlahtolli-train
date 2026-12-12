@@ -29,6 +29,7 @@ from typing import Any
 
 import torch
 
+from tlahtolli_train.qwen35_4b_gspo import load_qwen35_4b
 from tlahtolli_train.tlahtolli_align import align_documents_dp, verify_links_with_qe4b
 
 
@@ -140,10 +141,21 @@ def main() -> None:
     report: dict[str, Any] = {"split": args.split, "n_docs": len(docs), "models": {}}
 
     for spec in args.model_spec:
-        name, mpath, prefix = spec.split("::")
+        parts = spec.split("::")
+        name, mpath, prefix = parts[0], parts[1], parts[2]
+        mode = parts[3] if len(parts) > 3 else "enc"
         mt0 = time.time()
-        tok = AutoTokenizer.from_pretrained(mpath)
-        mod = AutoModel.from_pretrained(mpath, dtype=torch.bfloat16).to("cuda:0")
+        full_m: Any = None
+        if mode == "qwen4b":
+            full_m, tok = load_qwen35_4b(mpath, device="cuda:0", grad_ckpt=False)
+            mod = getattr(full_m, "model", full_m)
+            if hasattr(mod, "language_model"):
+                mod = mod.language_model
+            pool, bs = "last", 32
+        else:
+            tok = AutoTokenizer.from_pretrained(mpath)
+            mod = AutoModel.from_pretrained(mpath, dtype=torch.bfloat16).to("cuda:0")
+            pool, bs = "mean", 128
 
         per_doc: dict[str, Any] = {}
         all_links_by_doc: list[
@@ -151,7 +163,17 @@ def main() -> None:
         ] = []
         p_l, r_l, f1_l = [], [], []
         for k, sl, var, s_s, t_s, gold in docs:
-            links = align_documents_dp(s_s, t_s, mod, tok, prefix=prefix, band=32, device="cuda:0")
+            links = align_documents_dp(
+                s_s,
+                t_s,
+                mod,
+                tok,
+                prefix=prefix,
+                pool=pool,
+                batch_size=bs,
+                band=32,
+                device="cuda:0",
+            )
             sc = _score_links(links, gold)
             per_doc[k] = sc
             p_l.append(sc["precision"])
@@ -159,7 +181,7 @@ def main() -> None:
             f1_l.append(sc["f1"])
             all_links_by_doc.append((k, sl, var, links, gold))
 
-        del mod
+        del mod, full_m
         gc.collect()
         torch.cuda.empty_cache()
 
