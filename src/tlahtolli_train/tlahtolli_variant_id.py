@@ -67,8 +67,6 @@ def run_prepare(args: argparse.Namespace) -> None:
                 continue
             if nah in seen:
                 continue
-            if exclude_leaks and guard.is_leaked(nah)[0]:
-                continue
             seen.add(nah)
             ortho = str(row.get("orthography") or "unknown").strip().lower()
             if ortho not in ORTHO_LABELS:
@@ -80,7 +78,14 @@ def run_prepare(args: argparse.Namespace) -> None:
             if len(rows) < args.min_per_var:
                 continue
             rng.shuffle(rows)
-            out.extend(rows[:max_per_var])
+            kept: list[dict[str, str]] = []
+            for r in rows:
+                if exclude_leaks and guard.is_leaked(r["nah_text"])[0]:
+                    continue
+                kept.append(r)
+                if len(kept) >= max_per_var:
+                    break
+            out.extend(kept)
         rng.shuffle(out)
         return out
 
