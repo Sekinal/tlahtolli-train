@@ -179,7 +179,10 @@ def read_pairs(path: Path, stream: str, banned: set[str]) -> list[Pair]:
             if len(out) % 2:
                 src, tgt, sl, tl = tgt, src, tl, sl
         elif stream == "living":
-            src, tgt = r["prompt"].partition("\n")[2], r["reference"]
+            if "prompt" in r and "reference" in r:
+                src, tgt = r["prompt"].partition("\n")[2], r["reference"]
+            else:
+                src, tgt = r["src_text"], r["tgt_text"]
             sl, tl = r["src_lang"], r["tgt_lang"]
         else:
             if stream == "sentinel":
