@@ -117,7 +117,7 @@ def batched_token_and_byte_ll(
     seqs: list[tuple[list[int], int, int]] = []
     for p_txt, c_txt in pairs:
         pids = _render_4b_prompt_ids(tokenizer, p_txt)[:360]
-        cids = [int(x) for x in tokenizer(c_txt, add_special_tokens=False)["input_ids"]][:150]
+        cids = [int(x) for x in tokenizer(c_txt, add_special_tokens=False)["input_ids"]][:160]
         if cids:
             cids.append(eos_id)
         nbytes = max(1, len(c_txt.encode("utf-8")))
@@ -425,20 +425,113 @@ def run_rerank(args: argparse.Namespace) -> None:
             model, tokenizer, rev_pairs, microbatch_seqs=args.microbatch_seqs
         )
     print(f"[rerank] Scoring done in {time.time() - t0:.1f}s! Evaluating selectors...", flush=True)
+    del model
+    torch.cuda.empty_cache()
+
+    # Optional neural QE scoring (Tlahtolli-QE-XLM and/or Tlahtolli-QE-4B)
+    qe_xlm_map: dict[tuple[str, str, str, str, str], float] = {}
+    if args.qe_xlm_dir is not None and args.qe_xlm_dir.exists():
+        from tlahtolli_train.tlahtolli_qe_comet import (
+            build_qe_model,
+            format_qe_input,
+            score_qe_all,
+        )
+
+        qt0 = time.time()
+        qenc, qhead, qtok = build_qe_model(str(args.qe_xlm_dir), device="cuda:0")
+        head_p = args.qe_xlm_dir / "qe_head.pt"
+        if not head_p.exists():
+            head_p = args.qe_xlm_dir / "head.pt"
+        qhead.load_state_dict(torch.load(head_p, map_location="cuda:0"))
+        q_keys: list[tuple[str, str, str, str, str]] = []
+        q_pairs: list[tuple[str, str]] = []
+        seen_q: set[tuple[str, str, str, str, str]] = set()
+        for it in items:
+            for c in set(it["candidates"]):
+                qk = (it["src"], c, it["src_lang"], it["tgt_lang"], it["variant"])
+                if qk not in seen_q:
+                    seen_q.add(qk)
+                    q_keys.append(qk)
+                    q_pairs.append(format_qe_input(*qk))
+        q_vals = score_qe_all(qenc, qhead, qtok, q_pairs, batch_size=128, device="cuda:0")
+        qe_xlm_map = dict(zip(q_keys, q_vals, strict=True))
+        del qenc, qhead
+        torch.cuda.empty_cache()
+        print(
+            f"[rerank] Scored {len(q_keys):,} unique pairs with Tlahtolli-QE-XLM in "
+            f"{time.time() - qt0:.1f}s",
+            flush=True,
+        )
+
+    qe_4b_map: dict[tuple[str, str, str, str, str], float] = {}
+    if args.qe_4b_adapter is not None and args.qe_4b_head is not None:
+        from tlahtolli_train.qwen35_4b_gspo import apply_4b_rslora
+        from tlahtolli_train.tlahtolli_qe_4b import format_qe4b_text, score_qe4b_all
+
+        qt0 = time.time()
+        q4_model, q4_tok = load_qwen35_4b(args.preview_model, device="cuda:0", grad_ckpt=False)
+        apply_4b_rslora(q4_model, r=32, alpha=64.0)
+        ad_sd = torch.load(args.qe_4b_adapter / "adapter_state.pt", map_location="cuda:0")
+        q4_model.load_state_dict(ad_sd, strict=False)
+        lm_body = getattr(q4_model, "model", q4_model)
+        if hasattr(lm_body, "language_model"):
+            lm_body = lm_body.language_model
+        d_m = int(q4_model.get_input_embeddings().weight.shape[1])
+        head = torch.nn.Sequential(
+            torch.nn.LayerNorm(d_m),
+            torch.nn.Linear(d_m, 512),
+            torch.nn.GELU(),
+            torch.nn.Dropout(0.1),
+            torch.nn.Linear(512, 1),
+        ).to("cuda:0")
+        head.load_state_dict(torch.load(args.qe_4b_head, map_location="cuda:0"))
+        q4_keys: list[tuple[str, str, str, str, str]] = []
+        q4_texts: list[str] = []
+        seen_q4: set[tuple[str, str, str, str, str]] = set()
+        for it in items:
+            for c in set(it["candidates"]):
+                qk = (it["src"], c, it["src_lang"], it["tgt_lang"], it["variant"])
+                if qk not in seen_q4:
+                    seen_q4.add(qk)
+                    q4_keys.append(qk)
+                    q4_texts.append(format_qe4b_text(*qk))
+        q4_vals = score_qe4b_all(lm_body, head, q4_tok, q4_texts, batch_size=48)
+        qe_4b_map = dict(zip(q4_keys, q4_vals, strict=True))
+        del q4_model, head
+        torch.cuda.empty_cache()
+        print(
+            f"[rerank] Scored {len(q4_keys):,} unique pairs with Tlahtolli-QE-4B in "
+            f"{time.time() - qt0:.1f}s",
+            flush=True,
+        )
+
+    elite_tags = {t.strip() for t in args.elite_tags.split(",") if t.strip()}
+    has_qe = bool(qe_xlm_map or qe_4b_map)
 
     # Evaluate selectors across all 14 splits!
     selectors = [
         "greedy",
         "mbr",
+        "c_bal",
         "f_prev_raw",
         "f_prev_guarded",
         "f_prev_plus_mbr",
         "f_prev_mbr_rt",
+        "f_prev_cbal_rt",
+        "f_prev_cbal_el_rt",
         "oracle",
     ]
+    if has_qe:
+        selectors.insert(-1, "f_prev_cbal_rt_qe")
+        if qe_4b_map:
+            selectors.insert(-1, "qe_4b_only")
+        if qe_xlm_map:
+            selectors.insert(-1, "qe_xlm_only")
+
     preds_by_split: dict[str, dict[str, list[str]]] = {}
     refs_by_split: dict[str, list[str]] = {}
     is_nah_by_split: dict[str, bool] = {}
+    feature_rows: list[dict[str, Any]] = []
 
     for it in items:
         sp = it["split"]
@@ -449,19 +542,32 @@ def run_rerank(args: argparse.Namespace) -> None:
         refs_by_split[sp].append(it["tgt"])
 
         cands: list[str] = it["candidates"]
+        srcs_tags: list[str] = list(it.get("sources") or ["unk:0"] * len(cands))
+        model_tags = [st.split(":", 1)[0] for st in srcs_tags]
         is_to_nah = it["tgt_lang"] == "nah"
         k = len(cands)
         p_fwd = it["prompt"]
         src = it["src"]
 
-        # 1. Consensus MBR (preserving multiplicities, scoring unique strings once!)
+        # 1. Consensus MBR + Checkpoint-Balanced Consensus (C_bal) + Elite Agreement (C_elite)
         norm_cands = [to_inali_norm(c) if is_to_nah else c for c in cands]
         mbr_scores: list[float] = []
+        cbal_scores: list[float] = []
+        celite_scores: list[float] = []
         pair_cache: dict[tuple[str, str], float] = {}
+
+        # Group indices by model tag for equal-per-checkpoint weighting
+        by_model: dict[str, list[int]] = {}
+        for j, mt in enumerate(model_tags):
+            by_model.setdefault(mt, []).append(j)
+        elite_indices = [j for j, mt in enumerate(model_tags) if mt in elite_tags]
+
         for i in range(k):
             ci = norm_cands[i]
             if not ci.strip():
                 mbr_scores.append(0.0)
+                cbal_scores.append(0.0)
+                celite_scores.append(0.0)
                 continue
             tot = 0.0
             for j in range(k):
@@ -476,13 +582,36 @@ def run_rerank(args: argparse.Namespace) -> None:
                 tot += sc_v
             mbr_scores.append(tot / float(max(1, k - 1)))
 
-        # 2. Frozen Preview f_prev, b_prev, integrity
+            # Checkpoint-balanced mean across distinct models (excluding self i)
+            m_means: list[float] = []
+            for idxs in by_model.values():
+                others = [j for j in idxs if j != i]
+                if not others:
+                    continue
+                m_means.append(
+                    sum(pair_cache[(ci, norm_cands[j])] for j in others) / float(len(others))
+                )
+            cbal_scores.append(sum(m_means) / float(max(1, len(m_means))))
+
+            # Elite specialist agreement
+            el_others = [j for j in elite_indices if j != i]
+            if el_others:
+                celite_scores.append(
+                    sum(pair_cache[(ci, norm_cands[j])] for j in el_others)
+                    / float(len(el_others))
+                )
+            else:
+                celite_scores.append(cbal_scores[-1])
+
+        # 2. Frozen Preview f_prev, b_prev, integrity (NO double-counting of integrity!)
         f_vals = [fwd_tok_ll[fwd_pair_idx[(p_fwd, c)]] for c in cands]
         int_vals = [_integrity_penalty(src, c, is_to_nah=is_to_nah) for c in cands]
         f_guard = [f + pen for f, pen in zip(f_vals, int_vals, strict=True)]
 
-        zf = _zscore_group(f_guard)
+        zf_raw = _zscore_group(f_vals)
         zm = _zscore_group(mbr_scores)
+        zcbal = _zscore_group(cbal_scores)
+        zcel = _zscore_group(celite_scores)
         if args.include_reverse:
             b_vals = [
                 rev_tok_ll[
@@ -504,12 +633,56 @@ def run_rerank(args: argparse.Namespace) -> None:
             ]
             zb = _zscore_group(b_vals)
         else:
+            b_vals = [0.0] * k
             zb = [0.0] * k
 
-        # Zero-oracle combinations (fixed, non-tuned theoretical weights from calib!)
-        # Calib showed f_prev carries ~60-65%, MBR ~25-30%, RT ~10-15%
-        s_fm = [0.65 * zf[i] + 0.35 * zm[i] + int_vals[i] for i in range(k)]
-        s_fmr = [0.55 * zf[i] + 0.30 * zm[i] + 0.15 * zb[i] + int_vals[i] for i in range(k)]
+        qx_vals = (
+            [
+                qe_xlm_map[(src, c, it["src_lang"], it["tgt_lang"], it["variant"])]
+                for c in cands
+            ]
+            if qe_xlm_map
+            else [0.0] * k
+        )
+        q4_vals = (
+            [
+                qe_4b_map[(src, c, it["src_lang"], it["tgt_lang"], it["variant"])]
+                for c in cands
+            ]
+            if qe_4b_map
+            else [0.0] * k
+        )
+        zqx = _zscore_group(qx_vals) if qe_xlm_map else [0.0] * k
+        zq4 = _zscore_group(q4_vals) if qe_4b_map else [0.0] * k
+        zqe = (
+            [0.65 * zq4[i] + 0.35 * zqx[i] for i in range(k)]
+            if (qe_4b_map and qe_xlm_map)
+            else (zq4 if qe_4b_map else zqx)
+        )
+
+        # Zero-oracle combinations (clean single integrity guard!)
+        s_fm = [0.65 * zf_raw[i] + 0.35 * zm[i] + int_vals[i] for i in range(k)]
+        s_fmr = [0.55 * zf_raw[i] + 0.30 * zm[i] + 0.15 * zb[i] + int_vals[i] for i in range(k)]
+        s_fcbr = [
+            0.55 * zf_raw[i] + 0.30 * zcbal[i] + 0.15 * zb[i] + int_vals[i] for i in range(k)
+        ]
+        s_fcbelr = [
+            0.50 * zf_raw[i]
+            + 0.20 * zcbal[i]
+            + 0.15 * zcel[i]
+            + 0.15 * zb[i]
+            + int_vals[i]
+            for i in range(k)
+        ]
+        s_qe_all = [
+            0.40 * zf_raw[i]
+            + 0.20 * zcbal[i]
+            + 0.10 * zcel[i]
+            + 0.10 * zb[i]
+            + 0.20 * zqe[i]
+            + int_vals[i]
+            for i in range(k)
+        ]
 
         # Oracle@K (diagnostic only!)
         ref = it["tgt"]
@@ -520,11 +693,38 @@ def run_rerank(args: argparse.Namespace) -> None:
 
         preds_by_split[sp]["greedy"].append(it["greedy"])
         preds_by_split[sp]["mbr"].append(_pick(mbr_scores))
+        preds_by_split[sp]["c_bal"].append(_pick(cbal_scores))
         preds_by_split[sp]["f_prev_raw"].append(_pick(f_vals))
         preds_by_split[sp]["f_prev_guarded"].append(_pick(f_guard))
         preds_by_split[sp]["f_prev_plus_mbr"].append(_pick(s_fm))
         preds_by_split[sp]["f_prev_mbr_rt"].append(_pick(s_fmr))
+        preds_by_split[sp]["f_prev_cbal_rt"].append(_pick(s_fcbr))
+        preds_by_split[sp]["f_prev_cbal_el_rt"].append(_pick(s_fcbelr))
+        if has_qe:
+            preds_by_split[sp]["f_prev_cbal_rt_qe"].append(_pick(s_qe_all))
+            if qe_4b_map:
+                preds_by_split[sp]["qe_4b_only"].append(_pick(q4_vals))
+            if qe_xlm_map:
+                preds_by_split[sp]["qe_xlm_only"].append(_pick(qx_vals))
         preds_by_split[sp]["oracle"].append(_pick(or_scores))
+
+        if args.save_features_json is not None:
+            feature_rows.append(
+                {
+                    "split": sp,
+                    "is_to_nah": is_to_nah,
+                    "sources": srcs_tags,
+                    "f_vals": [round(x, 4) for x in f_vals],
+                    "b_vals": [round(x, 4) for x in b_vals],
+                    "mbr": [round(x, 4) for x in mbr_scores],
+                    "c_bal": [round(x, 4) for x in cbal_scores],
+                    "c_elite": [round(x, 4) for x in celite_scores],
+                    "int_pen": [round(x, 4) for x in int_vals],
+                    "qe_xlm": [round(x, 4) for x in qx_vals],
+                    "qe_4b": [round(x, 4) for x in q4_vals],
+                    "oracle_chrfpp": [round(x, 2) for x in or_scores],
+                }
+            )
 
     # Summarize across all 14 splits!
     summary: dict[str, Any] = {"pool": str(args.pool_json), "selectors": {}, "per_split": {}}
@@ -564,6 +764,11 @@ def run_rerank(args: argparse.Namespace) -> None:
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    if args.save_features_json is not None:
+        args.save_features_json.parent.mkdir(parents=True, exist_ok=True)
+        args.save_features_json.write_text(
+            json.dumps(feature_rows, ensure_ascii=False), encoding="utf-8"
+        )
     print(f"[rerank] ALL DONE in {time.time() - t0:.1f}s -> {args.output}", flush=True)
 
 
@@ -601,6 +806,14 @@ def main() -> None:
     p_rr.add_argument("--preview-model", required=True)
     p_rr.add_argument("--include-reverse", action="store_true")
     p_rr.add_argument("--microbatch-seqs", type=int, default=32)
+    p_rr.add_argument(
+        "--elite-tags",
+        default="rl6a_s90,rl7_s90,fork_fwd,rl10_bt,btrl4_s300,fork_rev",
+    )
+    p_rr.add_argument("--qe-xlm-dir", type=Path, default=None)
+    p_rr.add_argument("--qe-4b-adapter", type=Path, default=None)
+    p_rr.add_argument("--qe-4b-head", type=Path, default=None)
+    p_rr.add_argument("--save-features-json", type=Path, default=None)
     p_rr.add_argument("--output", type=Path, required=True)
 
     args = parser.parse_args()
